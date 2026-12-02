@@ -7,6 +7,8 @@ use std::iter::FromIterator;
 
 use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
+mod specialize;
+
 pub(crate) fn err(span: Span, msg: &str) -> TokenStream {
     let mut inner = TokenStream::new();
     let mut lit = Literal::string(msg);
@@ -195,7 +197,7 @@ fn default_inline_attr(has_inline: bool, span: Span) -> TokenStream {
 }
 
 pub(crate) enum GenericKind<'a> {
-    Lifetime,
+    Lifetime(&'a Ident),
     Type(&'a Ident),
     Const(&'a Ident),
 }
@@ -239,12 +241,12 @@ pub(crate) fn parse_generics<'a>(
     let mut params = Vec::new();
     for raw in split_top_level_commas(&toks[start..i]) {
         if is_punct(&raw[0], '\'') {
-            let Some(TokenTree::Ident(_)) = raw.get(1) else {
+            let Some(TokenTree::Ident(id)) = raw.get(1) else {
                 return Err(err(span_of(raw), "expected lifetime identifier after `'`"));
             };
             params.push(GenericParam {
                 tokens: raw,
-                kind: GenericKind::Lifetime,
+                kind: GenericKind::Lifetime(id),
             });
         } else if is_ident(&raw[0], "const") {
             let Some(TokenTree::Ident(id)) = raw.get(1) else {
@@ -349,6 +351,7 @@ pub(crate) struct ParsedSimdFn<'a> {
     pub(crate) descr_ty_ident: Ident,
     pub(crate) ret_toks: &'a [TokenTree],
     pub(crate) where_preds: Vec<&'a [TokenTree]>,
+    pub(crate) body_group: &'a Group,
 }
 
 pub(crate) fn parse_simd_fn<'a>(
@@ -460,6 +463,7 @@ pub(crate) fn parse_simd_fn<'a>(
         descr_ty_ident,
         ret_toks,
         where_preds,
+        body_group,
     })
 }
 
@@ -897,7 +901,7 @@ fn simd_dispatch_impl(attr: TokenStream, item: TokenStream) -> Result<TokenStrea
     let mut has_extra_type_or_const = false;
     for gp in &parsed.generic_params {
         match gp.kind {
-            GenericKind::Lifetime => dispatch_generic_list.push(gp.tokens),
+            GenericKind::Lifetime(_) => dispatch_generic_list.push(gp.tokens),
             GenericKind::Type(id) if id.to_string() == descr_ty_str => {
                 if !turbofish.is_empty() {
                     turbofish.push(TokenTree::Punct(Punct::new(',', Spacing::Alone)));
@@ -987,6 +991,27 @@ fn simd_dispatch_impl(attr: TokenStream, item: TokenStream) -> Result<TokenStrea
     }
     out.extend([brace(span, ts(fn_body))]);
     Ok(out)
+}
+
+/// Dispatches specialized per-ISA implementations inside a generic SIMD function.
+///
+/// # Example
+/// ```ignore
+/// #[simd_specialize(
+///     Avx512Descriptor => my_op_avx512,
+///     AvxDescriptor => my_op_avx,
+///     NeonDescriptor => my_op_neon,
+/// )]
+/// fn my_op<D: SimdDescriptor>(d: D, input: &[f32], output: &mut [f32]) {
+///     // Generic fallback body
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn simd_specialize(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match specialize::simd_specialize_impl(attr, item) {
+        Ok(tokens) => tokens,
+        Err(err_ts) => err_ts,
+    }
 }
 
 /// Generates per-instruction-set `#[test]` functions calling the annotated generic SIMD test.

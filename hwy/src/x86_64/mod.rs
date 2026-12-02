@@ -13,7 +13,7 @@ pub(super) mod sse42;
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::{SimdDescriptor, SimdDescriptor128};
+use crate::{SimdDescriptor, SimdDescriptor128, TypeFamily};
 
 const TIER_UNINIT: u8 = 0;
 const TIER_NONE: u8 = 1;
@@ -147,6 +147,23 @@ impl SimdDescriptor for Sse42Descriptor {
         // SAFETY: descriptor invariant guarantees `sse4.2,popcnt`.
         unsafe { inner(self, f) }
     }
+
+    #[inline(always)]
+    fn try_sse42<F: TypeFamily<Self> + TypeFamily<Sse42Descriptor>, P, IndRet>(
+        self,
+        p: P,
+        d_args: <F as TypeFamily<Self>>::Args,
+        f: impl FnOnce(
+            Sse42Descriptor,
+            P,
+            <F as TypeFamily<Sse42Descriptor>>::Args,
+        ) -> <F as TypeFamily<Sse42Descriptor>>::Ret<IndRet>,
+    ) -> Result<<F as TypeFamily<Self>>::Ret<IndRet>, (P, <F as TypeFamily<Self>>::Args)> {
+        self.call_inlined(
+            #[inline(always)]
+            |d| Ok(f(d, p, d_args)),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +252,23 @@ impl SimdDescriptor for AvxDescriptor {
         // SAFETY: descriptor invariant guarantees `avx2,fma,f16c,bmi1,bmi2,lzcnt,sse4.2,popcnt`.
         unsafe { inner(self, f) }
     }
+
+    #[inline(always)]
+    fn try_avx<F: TypeFamily<Self> + TypeFamily<AvxDescriptor>, P, IndRet>(
+        self,
+        p: P,
+        d_args: <F as TypeFamily<Self>>::Args,
+        f: impl FnOnce(
+            AvxDescriptor,
+            P,
+            <F as TypeFamily<AvxDescriptor>>::Args,
+        ) -> <F as TypeFamily<AvxDescriptor>>::Ret<IndRet>,
+    ) -> Result<<F as TypeFamily<Self>>::Ret<IndRet>, (P, <F as TypeFamily<Self>>::Args)> {
+        self.call_inlined(
+            #[inline(always)]
+            |d| Ok(f(d, p, d_args)),
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -284,7 +318,7 @@ impl Avx512IclDescriptor {
 }
 
 macro_rules! impl_avx512_descriptor {
-    ($descr:ident, $tier:ident, [$($tf:literal),+ $(,)?], $enable:literal) => {
+    ($descr:ident, $tier:ident, [$($tf:literal),+ $(,)?], $enable:literal, $try_method:ident) => {
         impl SimdDescriptor for $descr {
             const BYTES: usize = 64;
             const IS_EMULATED: bool = false;
@@ -345,6 +379,23 @@ macro_rules! impl_avx512_descriptor {
                 unsafe { inner(self, f) }
             }
 
+            #[inline(always)]
+            fn $try_method<F: TypeFamily<Self> + TypeFamily<$descr>, P, IndRet>(
+                self,
+                p: P,
+                d_args: <F as TypeFamily<Self>>::Args,
+                f: impl FnOnce(
+                    $descr,
+                    P,
+                    <F as TypeFamily<$descr>>::Args,
+                ) -> <F as TypeFamily<$descr>>::Ret<IndRet>,
+            ) -> Result<<F as TypeFamily<Self>>::Ret<IndRet>, (P, <F as TypeFamily<Self>>::Args)>
+            {
+                self.call_inlined(
+                    #[inline(always)]
+                    |d| Ok(f(d, p, d_args)),
+                )
+            }
         }
     };
 }
@@ -356,7 +407,8 @@ impl_avx512_descriptor!(
         "avx512f", "avx512bw", "avx512vl", "avx512dq", "avx2", "fma", "f16c", "bmi1", "bmi2",
         "lzcnt", "sse4.2", "popcnt",
     ],
-    "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c,bmi1,bmi2,lzcnt,sse4.2,popcnt"
+    "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c,bmi1,bmi2,lzcnt,sse4.2,popcnt",
+    try_avx512
 );
 
 impl_avx512_descriptor!(
@@ -380,7 +432,8 @@ impl_avx512_descriptor!(
         "sse4.2",
         "popcnt",
     ],
-    "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx512bitalg,avx512vpopcntdq,avx2,fma,f16c,bmi1,bmi2,lzcnt,sse4.2,popcnt"
+    "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx512bitalg,avx512vpopcntdq,avx2,fma,f16c,bmi1,bmi2,lzcnt,sse4.2,popcnt",
+    try_avx512icl
 );
 
 #[allow(unused_macros)]
