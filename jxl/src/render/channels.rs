@@ -5,7 +5,7 @@
 
 #![allow(unsafe_code)]
 
-use jxl_simd::{F32SimdVec, I32SimdVec, SimdDescriptor};
+use hwy::{F32Vec, I32Vec, SimdDescriptor};
 
 use crate::image::ImageDataType;
 use crate::render::low_memory_pipeline::row_buffers::RowBuffer;
@@ -22,49 +22,49 @@ pub trait VecStore<D: SimdDescriptor>: VecLoad<D> {
 }
 
 impl<D: SimdDescriptor> VecLoad<D> for f32 {
-    type Vec = D::F32Vec;
-    const LEN: usize = D::F32Vec::LEN;
+    type Vec = F32Vec<D>;
+    const LEN: usize = F32Vec::<D>::LEN;
 
     #[inline(always)]
-    fn load(d: D, slice: &[f32]) -> D::F32Vec {
-        D::F32Vec::load(d, slice)
+    fn load(d: D, slice: &[f32]) -> F32Vec<D> {
+        F32Vec::load(d, slice)
     }
 }
 
 impl<D: SimdDescriptor> VecStore<D> for f32 {
     #[inline(always)]
-    fn store(_d: D, vec: D::F32Vec, slice: &mut [f32]) {
+    fn store(_d: D, vec: F32Vec<D>, slice: &mut [f32]) {
         vec.store(slice);
     }
 }
 
 impl<D: SimdDescriptor> VecLoad<D> for i32 {
-    type Vec = D::I32Vec;
-    const LEN: usize = D::I32Vec::LEN;
+    type Vec = I32Vec<D>;
+    const LEN: usize = I32Vec::<D>::LEN;
 
     #[inline(always)]
-    fn load(d: D, slice: &[i32]) -> D::I32Vec {
-        D::I32Vec::load(d, slice)
+    fn load(d: D, slice: &[i32]) -> I32Vec<D> {
+        I32Vec::load(d, slice)
     }
 }
 
 impl<D: SimdDescriptor> VecLoad<D> for i16 {
-    type Vec = D::I32Vec;
-    const LEN: usize = D::I32Vec::LEN;
+    type Vec = I32Vec<D>;
+    const LEN: usize = I32Vec::<D>::LEN;
 
     #[inline(always)]
-    fn load(d: D, slice: &[i16]) -> D::I32Vec {
-        D::I32Vec::load_from_i16(d, slice)
+    fn load(d: D, slice: &[i16]) -> I32Vec<D> {
+        I32Vec::load_from_i16(d, slice)
     }
 }
 
 impl<D: SimdDescriptor> VecLoad<D> for u16 {
-    type Vec = D::I32Vec;
-    const LEN: usize = D::I32Vec::LEN;
+    type Vec = I32Vec<D>;
+    const LEN: usize = I32Vec::<D>::LEN;
 
     #[inline(always)]
-    fn load(d: D, slice: &[u16]) -> D::I32Vec {
-        D::I32Vec::load_from_u16(d, slice)
+    fn load(d: D, slice: &[u16]) -> I32Vec<D> {
+        I32Vec::load_from_u16(d, slice)
     }
 }
 
@@ -74,22 +74,22 @@ pub trait StoreInterleaved<D: SimdDescriptor, const NUM: usize>: VecStore<D> {
 
 impl<D: SimdDescriptor> StoreInterleaved<D, 2> for f32 {
     #[inline(always)]
-    fn store_interleaved(_d: D, vals: [D::F32Vec; 2], dest: &mut [f32]) {
-        D::F32Vec::store_interleaved_2(vals[0], vals[1], dest);
+    fn store_interleaved(_d: D, vals: [F32Vec<D>; 2], dest: &mut [f32]) {
+        F32Vec::store_interleaved_2(vals[0], vals[1], dest);
     }
 }
 
 impl<D: SimdDescriptor> StoreInterleaved<D, 4> for f32 {
     #[inline(always)]
-    fn store_interleaved(_d: D, vals: [D::F32Vec; 4], dest: &mut [f32]) {
-        D::F32Vec::store_interleaved_4(vals[0], vals[1], vals[2], vals[3], dest);
+    fn store_interleaved(_d: D, vals: [F32Vec<D>; 4], dest: &mut [f32]) {
+        F32Vec::store_interleaved_4(vals[0], vals[1], vals[2], vals[3], dest);
     }
 }
 
 impl<D: SimdDescriptor> StoreInterleaved<D, 8> for f32 {
     #[inline(always)]
-    fn store_interleaved(_d: D, vals: [D::F32Vec; 8], dest: &mut [f32]) {
-        D::F32Vec::store_interleaved_8(
+    fn store_interleaved(_d: D, vals: [F32Vec<D>; 8], dest: &mut [f32]) {
+        F32Vec::store_interleaved_8(
             vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], dest,
         );
     }
@@ -520,59 +520,55 @@ pub fn for_each_chunk<
 
 #[cfg(test)]
 mod tests {
-    use jxl_simd::{I32SimdVec, SimdDescriptor, simd_function, test_all_instruction_sets};
+    use hwy::{I32Vec, SimdDescriptor, simd_dispatch, simd_test};
 
     use super::*;
     use crate::image::DataTypeTag;
 
-    simd_function!(
-        run_radius1_sum_dispatch,
+    #[simd_dispatch(run_radius1_sum_dispatch)]
+    fn run_radius1_sum<D: SimdDescriptor>(
         d: D,
-        fn run_radius1_sum(
-            xsize: usize,
-            in_rows: &Channels<f32>,
-            out_rows: &mut ChannelsMut<f32>,
-        ) {
-            for_each_chunk(
-                d,
-                xsize,
-                in_rows.view::<1, 3, 1>(),
-                out_rows.view::<1, 1, 1>(),
-                |_x, inv, outv| {
-                    let top = inv.load::<_, 0>(d, -1, 0);
-                    let left = inv.load::<_, 0>(d, 0, -1);
-                    let center = inv.load::<_, 0>(d, 0, 0);
-                    let right = inv.load::<_, 0>(d, 0, 1);
-                    let bottom = inv.load::<_, 0>(d, 1, 0);
-                    outv.store::<_, 0>(d, 0, top + left + center + right + bottom);
-                },
-            );
-        }
-    );
+        xsize: usize,
+        in_rows: &Channels<f32>,
+        out_rows: &mut ChannelsMut<f32>,
+    ) {
+        for_each_chunk(
+            d,
+            xsize,
+            in_rows.view::<1, 3, 1>(),
+            out_rows.view::<1, 1, 1>(),
+            |_x, inv, outv| {
+                let top = inv.load::<_, 0>(d, -1, 0);
+                let left = inv.load::<_, 0>(d, 0, -1);
+                let center = inv.load::<_, 0>(d, 0, 0);
+                let right = inv.load::<_, 0>(d, 0, 1);
+                let bottom = inv.load::<_, 0>(d, 1, 0);
+                outv.store::<_, 0>(d, 0, top + left + center + right + bottom);
+            },
+        );
+    }
 
-    simd_function!(
-        run_interleaved_3ch_dispatch,
+    #[simd_dispatch(run_interleaved_3ch_dispatch)]
+    fn run_interleaved_3ch<D: SimdDescriptor>(
         d: D,
-        fn run_interleaved_3ch(
-            xsize: usize,
-            in_rows: &Channels<f32>,
-            out_rows: &mut ChannelsMut<f32>,
-        ) {
-            for_each_chunk(
-                d,
-                xsize,
-                in_rows.view::<3, 1, 0>(),
-                out_rows.view::<1, 2, 2>(),
-                |_x, inv, outv| {
-                    let c0 = inv.select_channel::<0>().load::<_, 0>(d, 0, 0);
-                    let c1 = inv.select_channel::<1>().load::<_, 0>(d, 0, 0);
-                    let c2 = inv.select_channel::<2>().load::<_, 0>(d, 0, 0);
-                    outv.store_interleaved::<_, 0>(d, 0, [c0, c1]);
-                    outv.store_interleaved::<_, 0>(d, 1, [c1, c2]);
-                },
-            );
-        }
-    );
+        xsize: usize,
+        in_rows: &Channels<f32>,
+        out_rows: &mut ChannelsMut<f32>,
+    ) {
+        for_each_chunk(
+            d,
+            xsize,
+            in_rows.view::<3, 1, 0>(),
+            out_rows.view::<1, 2, 2>(),
+            |_x, inv, outv| {
+                let c0 = inv.select_channel::<0>().load::<_, 0>(d, 0, 0);
+                let c1 = inv.select_channel::<1>().load::<_, 0>(d, 0, 0);
+                let c2 = inv.select_channel::<2>().load::<_, 0>(d, 0, 0);
+                outv.store_interleaved::<_, 0>(d, 0, [c0, c1]);
+                outv.store_interleaved::<_, 0>(d, 1, [c1, c2]);
+            },
+        );
+    }
 
     #[test]
     fn test_for_each_chunk_1ch_radius1() {
@@ -643,6 +639,7 @@ mod tests {
         }
     }
 
+    #[simd_test]
     fn for_each_chunk_stencil_arb<D: SimdDescriptor>(d: D) {
         arbtest::arbtest(|u| {
             let xsize = u.int_in_range(0..=64)?;
@@ -706,8 +703,7 @@ mod tests {
         });
     }
 
-    test_all_instruction_sets!(for_each_chunk_stencil_arb);
-
+    #[simd_test]
     fn for_each_chunk_interleaved_2_arb<D: SimdDescriptor>(d: D) {
         arbtest::arbtest(|u| {
             let xsize = u.int_in_range(0..=64)?;
@@ -757,8 +753,7 @@ mod tests {
         });
     }
 
-    test_all_instruction_sets!(for_each_chunk_interleaved_2_arb);
-
+    #[simd_test]
     fn for_each_chunk_interleaved_4_arb<D: SimdDescriptor>(d: D) {
         arbtest::arbtest(|u| {
             let xsize = u.int_in_range(0..=64)?;
@@ -813,8 +808,7 @@ mod tests {
         });
     }
 
-    test_all_instruction_sets!(for_each_chunk_interleaved_4_arb);
-
+    #[simd_test]
     fn for_each_chunk_interleaved_8_arb<D: SimdDescriptor>(d: D) {
         arbtest::arbtest(|u| {
             let xsize = u.int_in_range(0..=64)?;
@@ -886,8 +880,7 @@ mod tests {
         });
     }
 
-    test_all_instruction_sets!(for_each_chunk_interleaved_8_arb);
-
+    #[simd_test]
     fn for_each_chunk_integer_types_arb<D: SimdDescriptor>(d: D) {
         arbtest::arbtest(|u| {
             let xsize = u.int_in_range(0..=64)?;
@@ -917,7 +910,7 @@ mod tests {
                         in_channels.view::<1, 1, 0>(),
                         out_channels.view::<1, 1, 1>(),
                         |_x, inv, outv| {
-                            let val: D::I32Vec = inv.load::<_, 0>(d, 0, 0);
+                            let val: I32Vec<D> = inv.load::<_, 0>(d, 0, 0);
                             outv.store::<_, 0>(d, 0, val.as_f32());
                         },
                     );
@@ -953,7 +946,7 @@ mod tests {
                         in_channels.view::<1, 1, 0>(),
                         out_channels.view::<1, 1, 1>(),
                         |_x, inv, outv| {
-                            let val: D::I32Vec = inv.load::<_, 0>(d, 0, 0);
+                            let val: I32Vec<D> = inv.load::<_, 0>(d, 0, 0);
                             outv.store::<_, 0>(d, 0, val.as_f32());
                         },
                     );
@@ -989,7 +982,7 @@ mod tests {
                         in_channels.view::<1, 1, 0>(),
                         out_channels.view::<1, 1, 1>(),
                         |_x, inv, outv| {
-                            let val: D::I32Vec = inv.load::<_, 0>(d, 0, 0);
+                            let val: I32Vec<D> = inv.load::<_, 0>(d, 0, 0);
                             outv.store::<_, 0>(d, 0, val.as_f32());
                         },
                     );
@@ -1004,6 +997,4 @@ mod tests {
             Ok(())
         });
     }
-
-    test_all_instruction_sets!(for_each_chunk_integer_types_arb);
 }
