@@ -108,6 +108,8 @@ jobs:
             simd: avx
           - os: ubuntu-latest
             simd: avx512
+          - os: ubuntu-latest
+            simd: avx512icl
           - os: ubuntu-24.04-arm
             simd: neon
           - os: ubuntu-latest

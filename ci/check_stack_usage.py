@@ -157,14 +157,14 @@ def is_panic_or_abort(demangled_name: str) -> bool:
 
 
 def is_jxl_symbol(demangled_name: str) -> bool:
-    """Check if a function belongs to jxl, jxl_transforms, or jxl_simd."""
+    """Check if a function belongs to jxl, jxl_transforms, or hwy."""
     return (
         demangled_name.startswith("jxl::")
         or demangled_name.startswith("<jxl::")
         or demangled_name.startswith("jxl_transforms::")
         or demangled_name.startswith("<jxl_transforms::")
-        or demangled_name.startswith("jxl_simd::")
-        or demangled_name.startswith("<jxl_simd::")
+        or demangled_name.startswith("hwy::")
+        or demangled_name.startswith("<hwy::")
     )
 
 

@@ -36,7 +36,7 @@ safety comments and to be reviewed by a non-author Unsafe Rust expert.
 - [`jxl-gainmap`](jxl-gainmap/): Parser helpers for HDR gain map boxes.
 - [`jxl-image-rs-integration`](jxl-image-rs-integration/): Integration for the `image` crate.
 - [`jxl_cli`](jxl_cli/): CLI decoding and benchmarking tool.
-- [`jxl_cms`](jxl_cms/), [`jxl_simd`](jxl_simd/), [`jxl_transforms`](jxl_transforms/), [`jxl_macros`](jxl_macros/): Internal crates for color management, SIMD acceleration, transforms, and macros.
+- [`jxl_cms`](jxl_cms/), [`hwy`](hwy/), [`jxl_transforms`](jxl_transforms/), [`jxl_macros`](jxl_macros/): Internal crates for color management, SIMD acceleration, transforms, and macros.
 
 ## Usage
 

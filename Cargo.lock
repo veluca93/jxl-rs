@@ -700,7 +700,6 @@ dependencies = [
  "byteorder",
  "hwy",
  "jxl_macros",
- "jxl_simd",
  "jxl_transforms",
  "num-derive",
  "num-traits",
@@ -765,14 +764,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "jxl_simd"
-version = "0.8.0"
-dependencies = [
- "arbtest",
- "paste",
 ]
 
 [[package]]

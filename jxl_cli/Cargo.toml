@@ -37,6 +37,7 @@ all-simd = ["jxl/all-simd"]
 sse42 = ["jxl/sse42"]
 avx = ["jxl/avx"]
 avx512 = ["jxl/avx512"]
+avx512icl = ["jxl/avx512icl"]
 neon = ["jxl/neon"]
 simd128 = ["jxl/simd128"]
 
