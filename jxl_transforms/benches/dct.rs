@@ -7,7 +7,7 @@
 
 use criterion::measurement::Measurement;
 use criterion::{criterion_group, criterion_main, BenchmarkGroup, BenchmarkId, Criterion};
-use jxl_simd::{bench_all_instruction_sets, SimdDescriptor};
+use hwy::{bench_all_instruction_sets, SimdDescriptor};
 use jxl_transforms::*;
 
 const MAX_COEFF_AREA: usize = 256 * 256;

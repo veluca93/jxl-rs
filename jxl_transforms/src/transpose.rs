@@ -839,7 +839,6 @@ pub fn transpose<D: SimdDescriptor>(d: D, src: &[f32], dst: &mut [f32], rows: us
 /// `n x n` row-major matrix in `data` in place, transposing diagonal tile `(tile_idx, tile_idx)`
 /// and transposing+swapping off-diagonal tile pairs `(tile_idx, j)` and `(j, tile_idx)` for
 /// `j > tile_idx` in registers.
-#[allow(dead_code)] // Used by idct2d/idct_large once migrated.
 #[inline(always)]
 pub(crate) fn transpose_in_place_step<T: SimdElement, D: SimdDescriptor>(
     d: D,

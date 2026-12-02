@@ -6,7 +6,7 @@
 #![allow(clippy::excessive_precision)]
 #![allow(clippy::approx_constant)]
 
-use jxl_simd::{simd_function, SimdDescriptor};
+use hwy::{simd_dispatch, SimdDescriptor};
 
 use crate::transform_map::HfTransformType;
 use crate::*;
@@ -373,7 +373,8 @@ fn afv_transform_to_pixels<D: SimdDescriptor>(
     }
 }
 
-#[inline(always)]
+/// This includes a call to what libjxl calls lowest_frequencies_from_lf.
+#[simd_dispatch(transform_to_pixels)]
 pub fn transform_to_pixels_impl<D: SimdDescriptor>(
     d: D,
     transform_type: HfTransformType,
@@ -662,16 +663,3 @@ pub fn transform_to_pixels_impl<D: SimdDescriptor>(
         }
     };
 }
-
-simd_function!(
-    transform_to_pixels,
-    d: D,
-    /// This includes a call to what libjxl calls lowest_frequencies_from_lf.
-    pub fn transform_to_pixels_trampoline(
-        transform_type: HfTransformType,
-        lf: &mut [f32],
-        transform_buffer: &mut [f32],
-    ) {
-        transform_to_pixels_impl(d, transform_type, lf, transform_buffer);
-    }
-);
