@@ -299,6 +299,16 @@ impl<const ICL: bool> Avx512<ICL> {
         // SAFETY: `Avx512<ICL>` invariant is a strict superset of `AvxDescriptor`, including `avx2`..`sse` and `popcnt`.
         unsafe { AvxDescriptor::new_unchecked() }
     }
+
+    #[inline(always)]
+    pub(super) fn as_icl(self) -> Option<Avx512IclDescriptor> {
+        if ICL {
+            // SAFETY: `ICL == true` guarantees the `Avx512IclDescriptor` invariant.
+            Some(unsafe { Avx512IclDescriptor::new_unchecked() })
+        } else {
+            None
+        }
+    }
 }
 
 impl Avx512Descriptor {

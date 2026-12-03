@@ -8,9 +8,9 @@
 use std::array::from_fn;
 
 use crate::sealed::{
-    ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, F32ExtraBackend, FloatBackend,
-    I16ExtraBackend, I32ExtraBackend, IntBitBackend, LaneBackend, MaskBackend, MulBackend,
-    SignedBackend, U8ExtraBackend,
+    ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, F32ExtraBackend, F64ExtraBackend,
+    FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend, IntBitBackend, LaneBackend,
+    MaskBackend, MulBackend, SatBackend, SignedBackend, U8ExtraBackend,
 };
 use crate::{SimdDescriptor, SimdDescriptor128, TypeFamily, W8, W16, W32, W64, f16, generic_ops};
 
@@ -179,6 +179,14 @@ macro_rules! impl_emu_lane {
                 *dest = a;
             }
             #[inline(always)]
+            fn load_dup128_array(self, mem: &[$t; $n]) -> [$t; $n] {
+                *mem
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[$t]) -> [$t; $n] {
+                *mem.first_chunk::<$n>().unwrap()
+            }
+            #[inline(always)]
             fn zero_array() -> [$t; $n] {
                 [$z; $n]
             }
@@ -284,7 +292,29 @@ impl_emu_lane!(
         b[4 * i + 3]
     ]))
 );
+impl_emu_lane!(
+    f64,
+    2,
+    0.0,
+    |a: [f64; 2]| {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&a[0].to_ne_bytes());
+        out[8..].copy_from_slice(&a[1].to_ne_bytes());
+        out
+    },
+    |b: [u8; 16]| [
+        f64::from_ne_bytes(b[..8].try_into().unwrap()),
+        f64::from_ne_bytes(b[8..].try_into().unwrap()),
+    ]
+);
 impl_emu_lane!(u8, 16, 0, |a| a, |b| b);
+impl_emu_lane!(
+    i8,
+    16,
+    0,
+    |a: [i8; 16]| a.map(|x| x as u8),
+    |b: [u8; 16]| b.map(|x| x as i8)
+);
 impl_emu_lane!(
     i16,
     8,
@@ -314,6 +344,13 @@ impl_emu_lane!(
     bytes_conv!(u32, 4, 4).1
 );
 impl_emu_lane!(
+    i64,
+    2,
+    0,
+    bytes_conv!(i64, 2, 8).0,
+    bytes_conv!(i64, 2, 8).1
+);
+impl_emu_lane!(
     u64,
     2,
     0,
@@ -333,6 +370,10 @@ macro_rules! impl_emu_compare {
                 from_fn(|i| a[i] > b[i])
             }
             #[inline(always)]
+            fn ge(self, a: [$t; $n], b: [$t; $n]) -> [bool; $n] {
+                from_fn(|i| a[i] >= b[i])
+            }
+            #[inline(always)]
             fn eq_zero(self, a: [$t; $n]) -> [bool; $n] {
                 a.map(|x| x == $z)
             }
@@ -349,6 +390,10 @@ macro_rules! impl_emu_compare {
                 from_fn(|i| if m[i] { t[i] } else { f[i] })
             }
             #[inline(always)]
+            fn mask_select_zero(self, m: [bool; $n], t: [$t; $n]) -> [$t; $n] {
+                from_fn(|i| if m[i] { t[i] } else { $z })
+            }
+            #[inline(always)]
             fn mask_zero_select(self, m: [bool; $n], f: [$t; $n]) -> [$t; $n] {
                 from_fn(|i| if m[i] { $z } else { f[i] })
             }
@@ -356,11 +401,14 @@ macro_rules! impl_emu_compare {
     };
 }
 impl_emu_compare!(f32, 4, 0.0, f32::min, f32::max);
+impl_emu_compare!(f64, 2, 0.0, f64::min, f64::max);
+impl_emu_compare!(i8, 16, 0, Ord::min, Ord::max);
 impl_emu_compare!(u8, 16, 0, Ord::min, Ord::max);
 impl_emu_compare!(i16, 8, 0, Ord::min, Ord::max);
 impl_emu_compare!(u16, 8, 0, Ord::min, Ord::max);
 impl_emu_compare!(i32, 4, 0, Ord::min, Ord::max);
 impl_emu_compare!(u32, 4, 0, Ord::min, Ord::max);
+impl_emu_compare!(i64, 2, 0, Ord::min, Ord::max);
 impl_emu_compare!(u64, 2, 0, Ord::min, Ord::max);
 
 macro_rules! impl_emu_float_arith_signed {
@@ -425,6 +473,10 @@ macro_rules! impl_emu_float_arith_signed {
                 a.map(<$t>::round_ties_even)
             }
             #[inline(always)]
+            fn trunc(self, a: [$t; $n]) -> [$t; $n] {
+                a.map(<$t>::trunc)
+            }
+            #[inline(always)]
             fn copysign(self, a: [$t; $n], sign: [$t; $n]) -> [$t; $n] {
                 from_fn(|i| a[i].copysign(sign[i]))
             }
@@ -432,6 +484,7 @@ macro_rules! impl_emu_float_arith_signed {
     };
 }
 impl_emu_float_arith_signed!(f32, 4);
+impl_emu_float_arith_signed!(f64, 2);
 
 macro_rules! impl_emu_int_ops {
     ($(($t:ty, $n:literal)),*) => {
@@ -451,11 +504,21 @@ macro_rules! impl_emu_int_ops {
                 #[inline(always)] fn andnot(self, na: [$t; $n], b: [$t; $n]) -> [$t; $n] { from_fn(|i| !na[i] & b[i]) }
                 #[inline(always)] fn shl<const N: u32>(self, a: [$t; $n]) -> [$t; $n] { a.map(|x| x.wrapping_shl(N)) }
                 #[inline(always)] fn shr<const N: u32>(self, a: [$t; $n]) -> [$t; $n] { a.map(|x| x.wrapping_shr(N)) }
+                #[inline(always)] fn count_ones(self, a: [$t; $n]) -> [$t; $n] { a.map(|x| x.count_ones() as $t) }
             }
         )*
     };
 }
-impl_emu_int_ops!((u8, 16), (i16, 8), (u16, 8), (i32, 4), (u32, 4), (u64, 2));
+impl_emu_int_ops!(
+    (i8, 16),
+    (u8, 16),
+    (i16, 8),
+    (u16, 8),
+    (i32, 4),
+    (u32, 4),
+    (i64, 2),
+    (u64, 2)
+);
 
 macro_rules! impl_emu_signed_int {
     ($(($t:ty, $n:literal)),*) => {
@@ -466,7 +529,17 @@ macro_rules! impl_emu_signed_int {
         })*
     };
 }
-impl_emu_signed_int!((i16, 8), (i32, 4));
+impl_emu_signed_int!((i8, 16), (i16, 8), (i32, 4), (i64, 2));
+
+macro_rules! impl_emu_sat {
+    ($(($t:ty, $n:literal)),*) => {
+        $(impl SatBackend<$t> for Emu128Descriptor {
+            #[inline(always)] fn sat_add(self, a: [$t; $n], b: [$t; $n]) -> [$t; $n] { from_fn(|i| a[i].saturating_add(b[i])) }
+            #[inline(always)] fn sat_sub(self, a: [$t; $n], b: [$t; $n]) -> [$t; $n] { from_fn(|i| a[i].saturating_sub(b[i])) }
+        })*
+    };
+}
+impl_emu_sat!((i8, 16), (u8, 16), (i16, 8), (u16, 8));
 
 impl F32ExtraBackend for Emu128Descriptor {
     #[inline(always)]
@@ -490,6 +563,25 @@ impl F32ExtraBackend for Emu128Descriptor {
     #[inline(always)]
     fn f32_store_f16_bits(self, a: [f32; 4], dest: &mut [u16]) {
         *dest.first_chunk_mut::<4>().unwrap() = a.map(|x| f16::from_f32(x).to_bits());
+    }
+}
+
+impl F64ExtraBackend for Emu128Descriptor {
+    #[inline(always)]
+    fn f64_as_i64(self, a: [f64; 2]) -> [i64; 2] {
+        a.map(|x| x as i64)
+    }
+    #[inline(always)]
+    fn f64_from_f32_lo(self, a: [f32; 4]) -> [f64; 2] {
+        [a[0] as f64, a[1] as f64]
+    }
+    #[inline(always)]
+    fn f64_from_f32_hi(self, a: [f32; 4]) -> [f64; 2] {
+        [a[2] as f64, a[3] as f64]
+    }
+    #[inline(always)]
+    fn f64_to_f32(self, lo: [f64; 2], hi: [f64; 2]) -> [f32; 4] {
+        [lo[0] as f32, lo[1] as f32, hi[0] as f32, hi[1] as f32]
     }
 }
 
@@ -520,6 +612,13 @@ impl I32ExtraBackend for Emu128Descriptor {
     }
 }
 
+impl I64ExtraBackend for Emu128Descriptor {
+    #[inline(always)]
+    fn i64_as_f64(self, a: [i64; 2]) -> [f64; 2] {
+        a.map(|x| x as f64)
+    }
+}
+
 impl I16ExtraBackend for Emu128Descriptor {
     #[inline(always)]
     fn i16_store_u8(self, a: [i16; 8], dest: &mut [u8]) {
@@ -535,5 +634,13 @@ impl U8ExtraBackend for Emu128Descriptor {
     #[inline(always)]
     fn u8_swizzle_128_or_zero(self, a: [u8; 16], indices: [u8; 16]) -> [u8; 16] {
         indices.map(|idx| if idx < 16 { a[idx as usize] } else { 0 })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_nibbles_lo(self, a: [u8; 16], indices: [u8; 16]) -> [u8; 16] {
+        indices.map(|idx| a[(idx & 0x0F) as usize])
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_nibbles_hi(self, a: [u8; 16], indices: [u8; 16]) -> [u8; 16] {
+        indices.map(|idx| a[(idx >> 4) as usize])
     }
 }

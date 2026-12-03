@@ -10,11 +10,13 @@
 
 use std::arch::x86_64::*;
 
-use super::{Avx512Descriptor, Avx512IclDescriptor, arch_ops, avx512_call, avx512_shift};
+use super::{
+    Avx512Descriptor, Avx512IclDescriptor, arch_ops, avx512_call, avx512_shift, avx512icl_call,
+};
 use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,
-    FloatBackend, I16ExtraBackend, I32ExtraBackend, IntBitBackend, LaneBackend, MaskBackend,
-    MulBackend, SignedBackend, U8ExtraBackend,
+    F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,
+    IntBitBackend, LaneBackend, MaskBackend, MulBackend, SatBackend, SignedBackend, U8ExtraBackend,
 };
 use crate::{W8, W16, W32, W64, generic_ops};
 
@@ -61,6 +63,21 @@ impl U8ExtraBackend for Avx512Descriptor {
             _mm512_shuffle_epi8(a, _mm512_adds_epu8(indices, _mm512_set1_epi8(0x70)))
         })
     }
+    #[inline(always)]
+    fn u8_swizzle_128_nibbles_lo(self, a: __m512i, indices: __m512i) -> __m512i {
+        avx512_call!(self, |a: __m512i, indices: __m512i| -> __m512i {
+            _mm512_shuffle_epi8(a, _mm512_and_si512(indices, _mm512_set1_epi8(0x0F)))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_nibbles_hi(self, a: __m512i, indices: __m512i) -> __m512i {
+        avx512_call!(self, |a: __m512i, indices: __m512i| -> __m512i {
+            _mm512_shuffle_epi8(
+                a,
+                _mm512_and_si512(_mm512_srli_epi16::<4>(indices), _mm512_set1_epi8(0x0F)),
+            )
+        })
+    }
 }
 
 impl U8ExtraBackend for Avx512IclDescriptor {
@@ -68,6 +85,21 @@ impl U8ExtraBackend for Avx512IclDescriptor {
     fn u8_swizzle_128_or_zero(self, a: __m512i, indices: __m512i) -> __m512i {
         avx512_call!(self, |a: __m512i, indices: __m512i| -> __m512i {
             _mm512_shuffle_epi8(a, _mm512_adds_epu8(indices, _mm512_set1_epi8(0x70)))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_nibbles_lo(self, a: __m512i, indices: __m512i) -> __m512i {
+        avx512_call!(self, |a: __m512i, indices: __m512i| -> __m512i {
+            _mm512_shuffle_epi8(a, _mm512_and_si512(indices, _mm512_set1_epi8(0x0F)))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_nibbles_hi(self, a: __m512i, indices: __m512i) -> __m512i {
+        avx512_call!(self, |a: __m512i, indices: __m512i| -> __m512i {
+            _mm512_shuffle_epi8(
+                a,
+                _mm512_and_si512(_mm512_srli_epi16::<4>(indices), _mm512_set1_epi8(0x0F)),
+            )
         })
     }
 }
@@ -276,6 +308,16 @@ macro_rules! impl_avx512_common {
                 });
             }
             #[inline(always)]
+            fn load_dup128_array(self, mem: &[f32; 4]) -> __m512 {
+                avx512_call!(self, |mem: &[f32; 4]| -> __m512 {
+                    _mm512_broadcast_f32x4(arch_ops::_mm_loadu_ps(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[f32]) -> __m512 {
+                <Self as LaneBackend<f32>>::load_dup128_array(self, mem.first_chunk::<4>().unwrap())
+            }
+            #[inline(always)]
             fn zero_array() -> [f32; 16] {
                 [f32::ZERO; 16]
             }
@@ -337,6 +379,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512, b: __m512) -> u16 {
+                avx512_call!(self, |a: __m512, b: __m512| -> u16 {
+                    _mm512_cmp_ps_mask::<_CMP_GE_OQ>(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512) -> u16 {
                 avx512_call!(self, |a: __m512| -> u16 {
                     _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(a, _mm512_setzero_ps())
@@ -361,6 +409,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512|
                  -> __m512 {
                     _mm512_mask_blend_ps(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u16, if_true: __m512) -> __m512 {
+                avx512_call!(self, |mask: u16, if_true: __m512| -> __m512 {
+                    _mm512_maskz_mov_ps(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -462,6 +516,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn trunc(self, a: __m512) -> __m512 {
+                avx512_call!(self, |a: __m512| -> __m512 {
+                    _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(a)
+                })
+            }
+            #[inline(always)]
             fn copysign(self, a: __m512, sign: __m512) -> __m512 {
                 avx512_call!(self, |a: __m512, sign: __m512| -> __m512 {
                     let m = _mm512_set1_epi32(i32::MIN);
@@ -469,6 +529,554 @@ macro_rules! impl_avx512_common {
                         _mm512_andnot_si512(m, _mm512_castps_si512(a)),
                         _mm512_and_si512(m, _mm512_castps_si512(sign)),
                     ))
+                })
+            }
+        }
+        impl LaneBackend<f64> for $d {
+            type Raw = __m512d;
+            type Array = [f64; 8];
+
+            #[inline(always)]
+            fn zero(self) -> __m512d {
+                avx512_call!(self, || -> __m512d { _mm512_setzero_pd() })
+            }
+            #[inline(always)]
+            fn splat(self, v: f64) -> __m512d {
+                avx512_call!(self, |v: f64| -> __m512d { _mm512_set1_pd(v) })
+            }
+            #[inline(always)]
+            fn extract_lane0(self, a: __m512d) -> f64 {
+                avx512_call!(self, |a: __m512d| -> f64 {
+                    _mm_cvtsd_f64(_mm512_castpd512_pd128(a))
+                })
+            }
+            #[inline(always)]
+            fn load(self, mem: &[f64]) -> __m512d {
+                let chunk: &[f64; 8] = mem.first_chunk::<8>().unwrap();
+                avx512_call!(self, |chunk: &[f64; 8]| -> __m512d {
+                    arch_ops::_mm512_loadu_pd(chunk)
+                })
+            }
+            #[inline(always)]
+            fn store(self, a: __m512d, dest: &mut [f64]) {
+                let chunk: &mut [f64; 8] = dest.first_chunk_mut::<8>().unwrap();
+                avx512_call!(self, |chunk: &mut [f64; 8], a: __m512d| {
+                    arch_ops::_mm512_storeu_pd(chunk, a)
+                });
+            }
+            #[inline(always)]
+            fn load_array(self, mem: &[f64; 8]) -> __m512d {
+                avx512_call!(self, |mem: &[f64; 8]| -> __m512d {
+                    arch_ops::_mm512_loadu_pd(mem)
+                })
+            }
+            #[inline(always)]
+            fn store_array(self, a: __m512d, dest: &mut [f64; 8]) {
+                avx512_call!(self, |dest: &mut [f64; 8], a: __m512d| {
+                    arch_ops::_mm512_storeu_pd(dest, a)
+                });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[f64; 2]) -> __m512d {
+                avx512_call!(self, |mem: &[f64; 2]| -> __m512d {
+                    _mm512_broadcast_f64x2(arch_ops::_mm_loadu_pd(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[f64]) -> __m512d {
+                <Self as LaneBackend<f64>>::load_dup128_array(self, mem.first_chunk::<2>().unwrap())
+            }
+            #[inline(always)]
+            fn zero_array() -> [f64; 8] {
+                [f64::ZERO; 8]
+            }
+            #[inline(always)]
+            fn slice_as_array(slice: &[f64]) -> &[[f64; 8]] {
+                generic_ops::chunks(slice)
+            }
+            #[inline(always)]
+            fn slice_as_array_mut(slice: &mut [f64]) -> &mut [[f64; 8]] {
+                generic_ops::chunks_mut(slice)
+            }
+            #[inline(always)]
+            fn to_raw_bytes(self, a: __m512d) -> __m512i {
+                avx512_call!(self, |a: __m512d| -> __m512i { _mm512_castpd_si512(a) })
+            }
+            #[inline(always)]
+            fn from_raw_bytes(self, a: __m512i) -> __m512d {
+                avx512_call!(self, |a: __m512i| -> __m512d { _mm512_castsi512_pd(a) })
+            }
+            #[inline(always)]
+            fn interleave_lo(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_unpacklo_pd(a, b)
+                })
+            }
+            #[inline(always)]
+            fn interleave_hi(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_unpackhi_pd(a, b)
+                })
+            }
+        }
+
+        impl crate::SimdVec<f64, $d> {
+            /// Returns the underlying native SIMD register.
+            #[inline(always)]
+            pub fn raw(self) -> __m512d {
+                self.0
+            }
+
+            /// Wraps a native SIMD register with its descriptor token.
+            #[inline(always)]
+            pub fn from_raw(d: $d, raw: __m512d) -> Self {
+                Self(raw, d)
+            }
+        }
+
+        impl CompareBackend<f64> for $d {
+            #[inline(always)]
+            fn eq(self, a: __m512d, b: __m512d) -> u8 {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> u8 {
+                    _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(a, b)
+                })
+            }
+            #[inline(always)]
+            fn gt(self, a: __m512d, b: __m512d) -> u8 {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> u8 {
+                    _mm512_cmp_pd_mask::<_CMP_GT_OQ>(a, b)
+                })
+            }
+            #[inline(always)]
+            fn ge(self, a: __m512d, b: __m512d) -> u8 {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> u8 {
+                    _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, b)
+                })
+            }
+            #[inline(always)]
+            fn eq_zero(self, a: __m512d) -> u8 {
+                avx512_call!(self, |a: __m512d| -> u8 {
+                    _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(a, _mm512_setzero_pd())
+                })
+            }
+            #[inline(always)]
+            fn min(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_min_pd(a, b)
+                })
+            }
+            #[inline(always)]
+            fn max(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_max_pd(a, b)
+                })
+            }
+            #[inline(always)]
+            fn mask_select(self, mask: u8, if_true: __m512d, if_false: __m512d) -> __m512d {
+                avx512_call!(self, |mask: u8,
+                                    if_true: __m512d,
+                                    if_false: __m512d|
+                 -> __m512d {
+                    _mm512_mask_blend_pd(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u8, if_true: __m512d) -> __m512d {
+                avx512_call!(self, |mask: u8, if_true: __m512d| -> __m512d {
+                    _mm512_maskz_mov_pd(mask, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_zero_select(self, mask: u8, if_false: __m512d) -> __m512d {
+                avx512_call!(self, |mask: u8, if_false: __m512d| -> __m512d {
+                    _mm512_maskz_mov_pd(!mask, if_false)
+                })
+            }
+        }
+
+        impl ArithBackend<f64> for $d {
+            #[inline(always)]
+            fn add(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_add_pd(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sub(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_sub_pd(a, b)
+                })
+            }
+        }
+
+        impl MulBackend<f64> for $d {
+            #[inline(always)]
+            fn mul(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_mul_pd(a, b)
+                })
+            }
+        }
+        impl SignedBackend<f64> for $d {
+            #[inline(always)]
+            fn neg(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d {
+                    _mm512_castsi512_pd(_mm512_xor_si512(
+                        _mm512_castpd_si512(a),
+                        _mm512_set1_epi64(i64::MIN),
+                    ))
+                })
+            }
+            #[inline(always)]
+            fn abs(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d { _mm512_abs_pd(a) })
+            }
+            #[inline(always)]
+            fn lt_zero(self, a: __m512d) -> u8 {
+                avx512_call!(self, |a: __m512d| -> u8 {
+                    _mm512_cmp_pd_mask::<_CMP_LT_OQ>(a, _mm512_setzero_pd())
+                })
+            }
+        }
+        impl FloatBackend<f64> for $d {
+            #[inline(always)]
+            fn div(self, a: __m512d, b: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, b: __m512d| -> __m512d {
+                    _mm512_div_pd(a, b)
+                })
+            }
+            #[inline(always)]
+            fn mul_add(self, a: __m512d, mul: __m512d, add: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, mul: __m512d, add: __m512d| -> __m512d {
+                    _mm512_fmadd_pd(a, mul, add)
+                })
+            }
+            #[inline(always)]
+            fn neg_mul_add(self, a: __m512d, mul: __m512d, add: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, mul: __m512d, add: __m512d| -> __m512d {
+                    _mm512_fnmadd_pd(a, mul, add)
+                })
+            }
+            #[inline(always)]
+            fn sqrt(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d { _mm512_sqrt_pd(a) })
+            }
+            #[inline(always)]
+            fn floor(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d {
+                    _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(a)
+                })
+            }
+            #[inline(always)]
+            fn ceil(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d {
+                    _mm512_roundscale_pd::<{ _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC }>(a)
+                })
+            }
+            #[inline(always)]
+            fn round(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d {
+                    _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(a)
+                })
+            }
+            #[inline(always)]
+            fn trunc(self, a: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d| -> __m512d {
+                    _mm512_roundscale_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(a)
+                })
+            }
+            #[inline(always)]
+            fn copysign(self, a: __m512d, sign: __m512d) -> __m512d {
+                avx512_call!(self, |a: __m512d, sign: __m512d| -> __m512d {
+                    let m = _mm512_set1_epi64(i64::MIN);
+                    _mm512_castsi512_pd(_mm512_or_si512(
+                        _mm512_andnot_si512(m, _mm512_castpd_si512(a)),
+                        _mm512_and_si512(m, _mm512_castpd_si512(sign)),
+                    ))
+                })
+            }
+        }
+        impl LaneBackend<i8> for $d {
+            type Raw = __m512i;
+            type Array = [i8; 64];
+
+            #[inline(always)]
+            fn zero(self) -> __m512i {
+                avx512_call!(self, || -> __m512i { _mm512_setzero_si512() })
+            }
+            #[inline(always)]
+            fn splat(self, v: i8) -> __m512i {
+                avx512_call!(self, |v: i8| -> __m512i { _mm512_set1_epi8(v) })
+            }
+            #[inline(always)]
+            fn extract_lane0(self, a: __m512i) -> i8 {
+                avx512_call!(self, |a: __m512i| -> i8 {
+                    _mm_cvtsi128_si32(_mm512_castsi512_si128(a)) as i8
+                })
+            }
+            #[inline(always)]
+            fn load(self, mem: &[i8]) -> __m512i {
+                let chunk: &[i8; 64] = mem.first_chunk::<64>().unwrap();
+                avx512_call!(self, |chunk: &[i8; 64]| -> __m512i {
+                    arch_ops::_mm512_loadu_si512_i8(chunk)
+                })
+            }
+            #[inline(always)]
+            fn store(self, a: __m512i, dest: &mut [i8]) {
+                let chunk: &mut [i8; 64] = dest.first_chunk_mut::<64>().unwrap();
+                avx512_call!(self, |chunk: &mut [i8; 64], a: __m512i| {
+                    arch_ops::_mm512_storeu_si512_i8(chunk, a)
+                });
+            }
+            #[inline(always)]
+            fn load_array(self, mem: &[i8; 64]) -> __m512i {
+                avx512_call!(self, |mem: &[i8; 64]| -> __m512i {
+                    arch_ops::_mm512_loadu_si512_i8(mem)
+                })
+            }
+            #[inline(always)]
+            fn store_array(self, a: __m512i, dest: &mut [i8; 64]) {
+                avx512_call!(self, |dest: &mut [i8; 64], a: __m512i| {
+                    arch_ops::_mm512_storeu_si512_i8(dest, a)
+                });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[i8; 16]) -> __m512i {
+                avx512_call!(self, |mem: &[i8; 16]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_i8(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[i8]) -> __m512i {
+                <Self as LaneBackend<i8>>::load_dup128_array(self, mem.first_chunk::<16>().unwrap())
+            }
+            #[inline(always)]
+            fn zero_array() -> [i8; 64] {
+                [i8::ZERO; 64]
+            }
+            #[inline(always)]
+            fn slice_as_array(slice: &[i8]) -> &[[i8; 64]] {
+                generic_ops::chunks(slice)
+            }
+            #[inline(always)]
+            fn slice_as_array_mut(slice: &mut [i8]) -> &mut [[i8; 64]] {
+                generic_ops::chunks_mut(slice)
+            }
+            #[inline(always)]
+            fn to_raw_bytes(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i { a })
+            }
+            #[inline(always)]
+            fn from_raw_bytes(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i { a })
+            }
+            #[inline(always)]
+            fn interleave_lo(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_unpacklo_epi8(a, b)
+                })
+            }
+            #[inline(always)]
+            fn interleave_hi(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_unpackhi_epi8(a, b)
+                })
+            }
+        }
+
+        impl crate::SimdVec<i8, $d> {
+            /// Returns the underlying native SIMD register.
+            #[inline(always)]
+            pub fn raw(self) -> __m512i {
+                self.0
+            }
+
+            /// Wraps a native SIMD register with its descriptor token.
+            #[inline(always)]
+            pub fn from_raw(d: $d, raw: __m512i) -> Self {
+                Self(raw, d)
+            }
+        }
+
+        impl CompareBackend<i8> for $d {
+            #[inline(always)]
+            fn eq(self, a: __m512i, b: __m512i) -> u64 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u64 {
+                    _mm512_cmpeq_epi8_mask(a, b)
+                })
+            }
+            #[inline(always)]
+            fn gt(self, a: __m512i, b: __m512i) -> u64 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u64 {
+                    _mm512_cmpgt_epi8_mask(a, b)
+                })
+            }
+            #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u64 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u64 {
+                    _mm512_cmpge_epi8_mask(a, b)
+                })
+            }
+            #[inline(always)]
+            fn eq_zero(self, a: __m512i) -> u64 {
+                avx512_call!(self, |a: __m512i| -> u64 {
+                    _mm512_cmpeq_epi8_mask(a, _mm512_setzero_si512())
+                })
+            }
+            #[inline(always)]
+            fn min(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_min_epi8(a, b)
+                })
+            }
+            #[inline(always)]
+            fn max(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_max_epi8(a, b)
+                })
+            }
+            #[inline(always)]
+            fn mask_select(self, mask: u64, if_true: __m512i, if_false: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u64,
+                                    if_true: __m512i,
+                                    if_false: __m512i|
+                 -> __m512i {
+                    _mm512_mask_blend_epi8(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u64, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u64, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi8(mask, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_zero_select(self, mask: u64, if_false: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u64, if_false: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi8(!mask, if_false)
+                })
+            }
+        }
+
+        impl ArithBackend<i8> for $d {
+            #[inline(always)]
+            fn add(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_add_epi8(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sub(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_sub_epi8(a, b)
+                })
+            }
+        }
+
+        impl MulBackend<i8> for $d {
+            #[inline(always)]
+            fn mul(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    let lo = _mm512_and_si512(_mm512_mullo_epi16(a, b), _mm512_set1_epi16(0x00FF));
+                    let hi = _mm512_slli_epi16::<8>(_mm512_mullo_epi16(
+                        _mm512_srli_epi16::<8>(a),
+                        _mm512_srli_epi16::<8>(b),
+                    ));
+                    _mm512_or_si512(lo, hi)
+                })
+            }
+        }
+        impl SignedBackend<i8> for $d {
+            #[inline(always)]
+            fn neg(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i {
+                    _mm512_sub_epi8(_mm512_setzero_si512(), a)
+                })
+            }
+            #[inline(always)]
+            fn abs(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i { _mm512_abs_epi8(a) })
+            }
+            #[inline(always)]
+            fn lt_zero(self, a: __m512i) -> u64 {
+                avx512_call!(self, |a: __m512i| -> u64 {
+                    _mm512_cmpgt_epi8_mask(_mm512_setzero_si512(), a)
+                })
+            }
+        }
+        impl IntBitBackend<i8> for $d {
+            #[inline(always)]
+            fn bit_and(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_and_si512(a, b)
+                })
+            }
+            #[inline(always)]
+            fn bit_or(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_or_si512(a, b)
+                })
+            }
+            #[inline(always)]
+            fn bit_xor(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_xor_si512(a, b)
+                })
+            }
+            #[inline(always)]
+            fn bit_not(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i {
+                    _mm512_xor_si512(a, _mm512_set1_epi32(-1))
+                })
+            }
+            #[inline(always)]
+            fn andnot(self, not_a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |not_a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_andnot_si512(not_a, b)
+                })
+            }
+            #[inline(always)]
+            fn shl<const AMOUNT: u32>(self, a: __m512i) -> __m512i {
+                avx512_shift!(self, AMOUNT, |a: __m512i| -> __m512i {
+                    _mm512_and_si512(
+                        _mm512_slli_epi16::<AMOUNT>(a),
+                        _mm512_set1_epi8((0xFFu8.checked_shl(AMOUNT).unwrap_or(0)) as i8),
+                    )
+                })
+            }
+            #[inline(always)]
+            fn shr<const AMOUNT: u32>(self, a: __m512i) -> __m512i {
+                avx512_shift!(self, AMOUNT, |a: __m512i| -> __m512i {
+                    let b = _mm512_set1_epi8(-128);
+                    _mm512_sub_epi8(
+                        _mm512_and_si512(
+                            _mm512_srli_epi16::<AMOUNT>(_mm512_xor_si512(a, b)),
+                            _mm512_set1_epi8((0xFFu8.checked_shr(AMOUNT).unwrap_or(0)) as i8),
+                        ),
+                        _mm512_set1_epi8((0x80u8.checked_shr(AMOUNT).unwrap_or(0)) as i8),
+                    )
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi8(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<i8, Self>(self, a)
+                }
+            }
+        }
+        impl SatBackend<i8> for $d {
+            #[inline(always)]
+            fn sat_add(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_adds_epi8(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sat_sub(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_subs_epi8(a, b)
                 })
             }
         }
@@ -515,6 +1123,16 @@ macro_rules! impl_avx512_common {
                 avx512_call!(self, |dest: &mut [u8; 64], a: __m512i| {
                     arch_ops::_mm512_storeu_si512_u8(dest, a)
                 });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[u8; 16]) -> __m512i {
+                avx512_call!(self, |mem: &[u8; 16]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_u8(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[u8]) -> __m512i {
+                <Self as LaneBackend<u8>>::load_dup128_array(self, mem.first_chunk::<16>().unwrap())
             }
             #[inline(always)]
             fn zero_array() -> [u8; 64] {
@@ -578,6 +1196,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u64 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u64 {
+                    _mm512_cmpge_epu8_mask(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512i) -> u64 {
                 avx512_call!(self, |a: __m512i| -> u64 {
                     _mm512_cmpeq_epi8_mask(a, _mm512_setzero_si512())
@@ -602,6 +1226,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512i|
                  -> __m512i {
                     _mm512_mask_blend_epi8(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u64, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u64, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi8(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -689,6 +1319,28 @@ macro_rules! impl_avx512_common {
                     )
                 })
             }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi8(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<u8, Self>(self, a)
+                }
+            }
+        }
+        impl SatBackend<u8> for $d {
+            #[inline(always)]
+            fn sat_add(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_adds_epu8(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sat_sub(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_subs_epu8(a, b)
+                })
+            }
         }
         impl LaneBackend<i16> for $d {
             type Raw = __m512i;
@@ -733,6 +1385,16 @@ macro_rules! impl_avx512_common {
                 avx512_call!(self, |dest: &mut [i16; 32], a: __m512i| {
                     arch_ops::_mm512_storeu_si512_i16(dest, a)
                 });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[i16; 8]) -> __m512i {
+                avx512_call!(self, |mem: &[i16; 8]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_i16(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[i16]) -> __m512i {
+                <Self as LaneBackend<i16>>::load_dup128_array(self, mem.first_chunk::<8>().unwrap())
             }
             #[inline(always)]
             fn zero_array() -> [i16; 32] {
@@ -796,6 +1458,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u32 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u32 {
+                    _mm512_cmpge_epi16_mask(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512i) -> u32 {
                 avx512_call!(self, |a: __m512i| -> u32 {
                     _mm512_cmpeq_epi16_mask(a, _mm512_setzero_si512())
@@ -820,6 +1488,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512i|
                  -> __m512i {
                     _mm512_mask_blend_epi16(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u32, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u32, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi16(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -914,6 +1588,40 @@ macro_rules! impl_avx512_common {
                     _mm512_srai_epi16::<AMOUNT>(a)
                 })
             }
+            #[inline(always)]
+            fn shl_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_sllv_epi16(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn shr_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_srav_epi16(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi16(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<i16, Self>(self, a)
+                }
+            }
+        }
+        impl SatBackend<i16> for $d {
+            #[inline(always)]
+            fn sat_add(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_adds_epi16(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sat_sub(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_subs_epi16(a, b)
+                })
+            }
         }
         impl LaneBackend<u16> for $d {
             type Raw = __m512i;
@@ -958,6 +1666,16 @@ macro_rules! impl_avx512_common {
                 avx512_call!(self, |dest: &mut [u16; 32], a: __m512i| {
                     arch_ops::_mm512_storeu_si512_u16(dest, a)
                 });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[u16; 8]) -> __m512i {
+                avx512_call!(self, |mem: &[u16; 8]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_u16(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[u16]) -> __m512i {
+                <Self as LaneBackend<u16>>::load_dup128_array(self, mem.first_chunk::<8>().unwrap())
             }
             #[inline(always)]
             fn zero_array() -> [u16; 32] {
@@ -1021,6 +1739,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u32 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u32 {
+                    _mm512_cmpge_epu16_mask(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512i) -> u32 {
                 avx512_call!(self, |a: __m512i| -> u32 {
                     _mm512_cmpeq_epi16_mask(a, _mm512_setzero_si512())
@@ -1045,6 +1769,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512i|
                  -> __m512i {
                     _mm512_mask_blend_epi16(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u32, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u32, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi16(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -1121,6 +1851,40 @@ macro_rules! impl_avx512_common {
                     _mm512_srli_epi16::<AMOUNT>(a)
                 })
             }
+            #[inline(always)]
+            fn shl_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_sllv_epi16(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn shr_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_srlv_epi16(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi16(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<u16, Self>(self, a)
+                }
+            }
+        }
+        impl SatBackend<u16> for $d {
+            #[inline(always)]
+            fn sat_add(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_adds_epu16(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sat_sub(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_subs_epu16(a, b)
+                })
+            }
         }
         impl LaneBackend<i32> for $d {
             type Raw = __m512i;
@@ -1165,6 +1929,16 @@ macro_rules! impl_avx512_common {
                 avx512_call!(self, |dest: &mut [i32; 16], a: __m512i| {
                     arch_ops::_mm512_storeu_si512_i32(dest, a)
                 });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[i32; 4]) -> __m512i {
+                avx512_call!(self, |mem: &[i32; 4]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_i32(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[i32]) -> __m512i {
+                <Self as LaneBackend<i32>>::load_dup128_array(self, mem.first_chunk::<4>().unwrap())
             }
             #[inline(always)]
             fn zero_array() -> [i32; 16] {
@@ -1228,6 +2002,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u16 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u16 {
+                    _mm512_cmpge_epi32_mask(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512i) -> u16 {
                 avx512_call!(self, |a: __m512i| -> u16 {
                     _mm512_cmpeq_epi32_mask(a, _mm512_setzero_si512())
@@ -1252,6 +2032,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512i|
                  -> __m512i {
                     _mm512_mask_blend_epi32(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u16, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u16, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi32(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -1346,6 +2132,26 @@ macro_rules! impl_avx512_common {
                     _mm512_srai_epi32::<AMOUNT>(a)
                 })
             }
+            #[inline(always)]
+            fn shl_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_sllv_epi32(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn shr_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_srav_epi32(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi32(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<i32, Self>(self, a)
+                }
+            }
         }
         impl LaneBackend<u32> for $d {
             type Raw = __m512i;
@@ -1390,6 +2196,16 @@ macro_rules! impl_avx512_common {
                 avx512_call!(self, |dest: &mut [u32; 16], a: __m512i| {
                     arch_ops::_mm512_storeu_si512_u32(dest, a)
                 });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[u32; 4]) -> __m512i {
+                avx512_call!(self, |mem: &[u32; 4]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_u32(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[u32]) -> __m512i {
+                <Self as LaneBackend<u32>>::load_dup128_array(self, mem.first_chunk::<4>().unwrap())
             }
             #[inline(always)]
             fn zero_array() -> [u32; 16] {
@@ -1453,6 +2269,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u16 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u16 {
+                    _mm512_cmpge_epu32_mask(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512i) -> u16 {
                 avx512_call!(self, |a: __m512i| -> u16 {
                     _mm512_cmpeq_epi32_mask(a, _mm512_setzero_si512())
@@ -1477,6 +2299,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512i|
                  -> __m512i {
                     _mm512_mask_blend_epi32(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u16, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u16, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi32(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -1553,6 +2381,293 @@ macro_rules! impl_avx512_common {
                     _mm512_srli_epi32::<AMOUNT>(a)
                 })
             }
+            #[inline(always)]
+            fn shl_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_sllv_epi32(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn shr_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_srlv_epi32(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi32(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<u32, Self>(self, a)
+                }
+            }
+        }
+        impl LaneBackend<i64> for $d {
+            type Raw = __m512i;
+            type Array = [i64; 8];
+
+            #[inline(always)]
+            fn zero(self) -> __m512i {
+                avx512_call!(self, || -> __m512i { _mm512_setzero_si512() })
+            }
+            #[inline(always)]
+            fn splat(self, v: i64) -> __m512i {
+                avx512_call!(self, |v: i64| -> __m512i { _mm512_set1_epi64(v) })
+            }
+            #[inline(always)]
+            fn extract_lane0(self, a: __m512i) -> i64 {
+                avx512_call!(self, |a: __m512i| -> i64 {
+                    _mm_cvtsi128_si64(_mm512_castsi512_si128(a)) as i64
+                })
+            }
+            #[inline(always)]
+            fn load(self, mem: &[i64]) -> __m512i {
+                let chunk: &[i64; 8] = mem.first_chunk::<8>().unwrap();
+                avx512_call!(self, |chunk: &[i64; 8]| -> __m512i {
+                    arch_ops::_mm512_loadu_si512_i64(chunk)
+                })
+            }
+            #[inline(always)]
+            fn store(self, a: __m512i, dest: &mut [i64]) {
+                let chunk: &mut [i64; 8] = dest.first_chunk_mut::<8>().unwrap();
+                avx512_call!(self, |chunk: &mut [i64; 8], a: __m512i| {
+                    arch_ops::_mm512_storeu_si512_i64(chunk, a)
+                });
+            }
+            #[inline(always)]
+            fn load_array(self, mem: &[i64; 8]) -> __m512i {
+                avx512_call!(self, |mem: &[i64; 8]| -> __m512i {
+                    arch_ops::_mm512_loadu_si512_i64(mem)
+                })
+            }
+            #[inline(always)]
+            fn store_array(self, a: __m512i, dest: &mut [i64; 8]) {
+                avx512_call!(self, |dest: &mut [i64; 8], a: __m512i| {
+                    arch_ops::_mm512_storeu_si512_i64(dest, a)
+                });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[i64; 2]) -> __m512i {
+                avx512_call!(self, |mem: &[i64; 2]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_i64(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[i64]) -> __m512i {
+                <Self as LaneBackend<i64>>::load_dup128_array(self, mem.first_chunk::<2>().unwrap())
+            }
+            #[inline(always)]
+            fn zero_array() -> [i64; 8] {
+                [i64::ZERO; 8]
+            }
+            #[inline(always)]
+            fn slice_as_array(slice: &[i64]) -> &[[i64; 8]] {
+                generic_ops::chunks(slice)
+            }
+            #[inline(always)]
+            fn slice_as_array_mut(slice: &mut [i64]) -> &mut [[i64; 8]] {
+                generic_ops::chunks_mut(slice)
+            }
+            #[inline(always)]
+            fn to_raw_bytes(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i { a })
+            }
+            #[inline(always)]
+            fn from_raw_bytes(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i { a })
+            }
+            #[inline(always)]
+            fn interleave_lo(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_unpacklo_epi64(a, b)
+                })
+            }
+            #[inline(always)]
+            fn interleave_hi(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_unpackhi_epi64(a, b)
+                })
+            }
+        }
+
+        impl crate::SimdVec<i64, $d> {
+            /// Returns the underlying native SIMD register.
+            #[inline(always)]
+            pub fn raw(self) -> __m512i {
+                self.0
+            }
+
+            /// Wraps a native SIMD register with its descriptor token.
+            #[inline(always)]
+            pub fn from_raw(d: $d, raw: __m512i) -> Self {
+                Self(raw, d)
+            }
+        }
+
+        impl CompareBackend<i64> for $d {
+            #[inline(always)]
+            fn eq(self, a: __m512i, b: __m512i) -> u8 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u8 {
+                    _mm512_cmpeq_epi64_mask(a, b)
+                })
+            }
+            #[inline(always)]
+            fn gt(self, a: __m512i, b: __m512i) -> u8 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u8 {
+                    _mm512_cmpgt_epi64_mask(a, b)
+                })
+            }
+            #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u8 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u8 {
+                    _mm512_cmpge_epi64_mask(a, b)
+                })
+            }
+            #[inline(always)]
+            fn eq_zero(self, a: __m512i) -> u8 {
+                avx512_call!(self, |a: __m512i| -> u8 {
+                    _mm512_cmpeq_epi64_mask(a, _mm512_setzero_si512())
+                })
+            }
+            #[inline(always)]
+            fn min(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_min_epi64(a, b)
+                })
+            }
+            #[inline(always)]
+            fn max(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_max_epi64(a, b)
+                })
+            }
+            #[inline(always)]
+            fn mask_select(self, mask: u8, if_true: __m512i, if_false: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u8,
+                                    if_true: __m512i,
+                                    if_false: __m512i|
+                 -> __m512i {
+                    _mm512_mask_blend_epi64(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u8, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u8, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi64(mask, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_zero_select(self, mask: u8, if_false: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u8, if_false: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi64(!mask, if_false)
+                })
+            }
+        }
+
+        impl ArithBackend<i64> for $d {
+            #[inline(always)]
+            fn add(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_add_epi64(a, b)
+                })
+            }
+            #[inline(always)]
+            fn sub(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_sub_epi64(a, b)
+                })
+            }
+        }
+
+        impl MulBackend<i64> for $d {
+            #[inline(always)]
+            fn mul(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_mullo_epi64(a, b)
+                })
+            }
+        }
+        impl SignedBackend<i64> for $d {
+            #[inline(always)]
+            fn neg(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i {
+                    _mm512_sub_epi64(_mm512_setzero_si512(), a)
+                })
+            }
+            #[inline(always)]
+            fn abs(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i { _mm512_abs_epi64(a) })
+            }
+            #[inline(always)]
+            fn lt_zero(self, a: __m512i) -> u8 {
+                avx512_call!(self, |a: __m512i| -> u8 {
+                    _mm512_cmpgt_epi64_mask(_mm512_setzero_si512(), a)
+                })
+            }
+        }
+        impl IntBitBackend<i64> for $d {
+            #[inline(always)]
+            fn bit_and(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_and_si512(a, b)
+                })
+            }
+            #[inline(always)]
+            fn bit_or(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_or_si512(a, b)
+                })
+            }
+            #[inline(always)]
+            fn bit_xor(self, a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_xor_si512(a, b)
+                })
+            }
+            #[inline(always)]
+            fn bit_not(self, a: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i| -> __m512i {
+                    _mm512_xor_si512(a, _mm512_set1_epi32(-1))
+                })
+            }
+            #[inline(always)]
+            fn andnot(self, not_a: __m512i, b: __m512i) -> __m512i {
+                avx512_call!(self, |not_a: __m512i, b: __m512i| -> __m512i {
+                    _mm512_andnot_si512(not_a, b)
+                })
+            }
+            #[inline(always)]
+            fn shl<const AMOUNT: u32>(self, a: __m512i) -> __m512i {
+                avx512_shift!(self, AMOUNT, |a: __m512i| -> __m512i {
+                    _mm512_slli_epi64::<AMOUNT>(a)
+                })
+            }
+            #[inline(always)]
+            fn shr<const AMOUNT: u32>(self, a: __m512i) -> __m512i {
+                avx512_shift!(self, AMOUNT, |a: __m512i| -> __m512i {
+                    _mm512_srai_epi64::<AMOUNT>(a)
+                })
+            }
+            #[inline(always)]
+            fn shl_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_sllv_epi64(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn shr_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_srav_epi64(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi64(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<i64, Self>(self, a)
+                }
+            }
         }
         impl LaneBackend<u64> for $d {
             type Raw = __m512i;
@@ -1597,6 +2712,16 @@ macro_rules! impl_avx512_common {
                 avx512_call!(self, |dest: &mut [u64; 8], a: __m512i| {
                     arch_ops::_mm512_storeu_si512_u64(dest, a)
                 });
+            }
+            #[inline(always)]
+            fn load_dup128_array(self, mem: &[u64; 2]) -> __m512i {
+                avx512_call!(self, |mem: &[u64; 2]| -> __m512i {
+                    _mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_u64(mem))
+                })
+            }
+            #[inline(always)]
+            fn load_dup128(self, mem: &[u64]) -> __m512i {
+                <Self as LaneBackend<u64>>::load_dup128_array(self, mem.first_chunk::<2>().unwrap())
             }
             #[inline(always)]
             fn zero_array() -> [u64; 8] {
@@ -1660,6 +2785,12 @@ macro_rules! impl_avx512_common {
                 })
             }
             #[inline(always)]
+            fn ge(self, a: __m512i, b: __m512i) -> u8 {
+                avx512_call!(self, |a: __m512i, b: __m512i| -> u8 {
+                    _mm512_cmpge_epu64_mask(a, b)
+                })
+            }
+            #[inline(always)]
             fn eq_zero(self, a: __m512i) -> u8 {
                 avx512_call!(self, |a: __m512i| -> u8 {
                     _mm512_cmpeq_epi64_mask(a, _mm512_setzero_si512())
@@ -1684,6 +2815,12 @@ macro_rules! impl_avx512_common {
                                     if_false: __m512i|
                  -> __m512i {
                     _mm512_mask_blend_epi64(mask, if_false, if_true)
+                })
+            }
+            #[inline(always)]
+            fn mask_select_zero(self, mask: u8, if_true: __m512i) -> __m512i {
+                avx512_call!(self, |mask: u8, if_true: __m512i| -> __m512i {
+                    _mm512_maskz_mov_epi64(mask, if_true)
                 })
             }
             #[inline(always)]
@@ -1760,6 +2897,26 @@ macro_rules! impl_avx512_common {
                     _mm512_srli_epi64::<AMOUNT>(a)
                 })
             }
+            #[inline(always)]
+            fn shl_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_sllv_epi64(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn shr_vec(self, a: __m512i, counts: __m512i) -> __m512i {
+                avx512_call!(self, |a: __m512i, counts: __m512i| -> __m512i {
+                    _mm512_srlv_epi64(a, counts)
+                })
+            }
+            #[inline(always)]
+            fn count_ones(self, a: __m512i) -> __m512i {
+                if let Some(icl) = self.as_icl() {
+                    avx512icl_call!(icl, |a: __m512i| -> __m512i { _mm512_popcnt_epi64(a) })
+                } else {
+                    generic_ops::int_count_ones_default::<u64, Self>(self, a)
+                }
+            }
         }
         impl F32ExtraBackend for $d {
             #[inline(always)]
@@ -1798,6 +2955,41 @@ macro_rules! impl_avx512_common {
                         _mm512_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(a),
                     );
                 });
+            }
+        }
+
+        impl F64ExtraBackend for $d {
+            #[inline(always)]
+            fn f64_as_i64(self, a: __m512d) -> __m512i {
+                avx512_call!(self, |a: __m512d| -> __m512i { _mm512_cvttpd_epi64(a) })
+            }
+            #[inline(always)]
+            fn f64_from_f32_lo(self, a: __m512) -> __m512d {
+                avx512_call!(self, |a: __m512| -> __m512d {
+                    _mm512_cvtps_pd(_mm512_castps512_ps256(a))
+                })
+            }
+            #[inline(always)]
+            fn f64_from_f32_hi(self, a: __m512) -> __m512d {
+                avx512_call!(self, |a: __m512| -> __m512d {
+                    _mm512_cvtps_pd(_mm512_extractf32x8_ps::<1>(a))
+                })
+            }
+            #[inline(always)]
+            fn f64_to_f32(self, lo: __m512d, hi: __m512d) -> __m512 {
+                avx512_call!(self, |lo: __m512d, hi: __m512d| -> __m512 {
+                    _mm512_castsi512_ps(_mm512_inserti64x4::<1>(
+                        _mm512_castps_si512(_mm512_castps256_ps512(_mm512_cvtpd_ps(lo))),
+                        _mm256_castps_si256(_mm512_cvtpd_ps(hi)),
+                    ))
+                })
+            }
+        }
+
+        impl I64ExtraBackend for $d {
+            #[inline(always)]
+            fn i64_as_f64(self, a: __m512i) -> __m512d {
+                avx512_call!(self, |a: __m512i| -> __m512d { _mm512_cvtepi64_pd(a) })
             }
         }
 
