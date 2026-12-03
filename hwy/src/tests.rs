@@ -4,10 +4,10 @@
 // license that can be found in the LICENSE file.
 
 use crate::{
-    ComparableElement, DemoteTo, Emu128Descriptor, F32Vec, F64Vec, FloatElement, I8Vec, I16Vec,
-    I32Vec, I64Vec, IntElement, MaskWidth, MulElement, PromoteTo, SatElement, SignedElement,
-    SimdBlock128, SimdDescriptor, SimdElement, SimdMask, SimdVec, U8Vec, U16Vec, U32Vec, U64Vec,
-    W8, W16, W32, W64, simd_specialize, simd_test,
+    ArithElement, ComparableElement, DemoteTo, Emu128Descriptor, F32Vec, F64Vec, FloatElement,
+    I8Vec, I16Vec, I32Vec, I64Vec, IntElement, MaskPack2, MaskPack4, MaskWidth, MulElement,
+    PromoteTo, SatElement, SignedElement, SimdBlock128, SimdDescriptor, SimdElement, SimdMask,
+    SimdVec, U8Vec, U16Vec, U32Vec, U64Vec, W8, W16, W32, W64, simd_specialize, simd_test,
 };
 
 struct Rng(u64);
@@ -1363,6 +1363,520 @@ fn test_simd_specialize_vec_refs_and_mixed_params<D: SimdDescriptor>(d: D) {
     assert_eq!(out[0], 22.0);
 }
 
+fn check_bitmask_for_width<W, T, D>(d: D, zero: T, one: T)
+where
+    W: MaskWidth,
+    T: SimdElement + ComparableElement<Mask = W>,
+    D: SimdDescriptor,
+{
+    let len = SimdVec::<T, D>::LEN;
+    assert_eq!(SimdMask::<W, D>::LEN, len);
+    let full_mask = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+
+    let v_zero = SimdVec::splat(d, zero);
+    let v_one = SimdVec::splat(d, one);
+    assert_eq!(v_zero.eq(v_one).to_bitmask(), 0);
+    assert_eq!(v_one.eq(v_one).to_bitmask(), full_mask);
+
+    for lane in 0..len {
+        let mut buf = vec![zero; len];
+        buf[lane] = one;
+        let m = SimdVec::load(d, &buf).eq(v_one);
+        let single = 1u64 << lane;
+        assert_eq!(m.to_bitmask(), single, "single lane={lane} len={len}");
+        assert_eq!(
+            (!m).to_bitmask(),
+            full_mask ^ single,
+            "inverted lane={lane} len={len}"
+        );
+    }
+
+    for pat in [
+        0x5555_5555_5555_5555u64,
+        0xAAAA_AAAA_AAAA_AAAAu64,
+        0x8000_0001_8000_0001u64,
+        0xF00F_0FF0_C33C_3CC3u64,
+        0x8000_0000_0000_0000u64,
+        0x0000_0000_8000_0000u64,
+    ] {
+        let expected = pat & full_mask;
+        let buf: Vec<T> = (0..len)
+            .map(|i| {
+                if ((expected >> i) & 1) != 0 {
+                    one
+                } else {
+                    zero
+                }
+            })
+            .collect();
+        let m = SimdVec::load(d, &buf).eq(v_one);
+        assert_eq!(m.to_bitmask(), expected, "pattern={pat:#x} len={len}");
+    }
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let raw: u64 = u.arbitrary()?;
+        let expected = raw & full_mask;
+        let buf: Vec<T> = (0..len)
+            .map(|i| {
+                if ((expected >> i) & 1) != 0 {
+                    one
+                } else {
+                    zero
+                }
+            })
+            .collect();
+        let m = SimdVec::load(d, &buf).eq(v_one);
+        assert_eq!(m.to_bitmask(), expected);
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_mask_to_bitmask<D: SimdDescriptor>(d: D) {
+    check_bitmask_for_width::<W8, u8, D>(d, 0, 1);
+    check_bitmask_for_width::<W16, u16, D>(d, 0, 1);
+    check_bitmask_for_width::<W32, u32, D>(d, 0, 1);
+    check_bitmask_for_width::<W64, u64, D>(d, 0, 1);
+
+    // Also test float comparison masks (`__m128`/`__m256`/`__mmask*` on x86).
+    check_bitmask_for_width::<W32, f32, D>(d, 0.0, 1.0);
+    check_bitmask_for_width::<W64, f64, D>(d, 0.0, 1.0);
+}
+
+fn check_slide_n<
+    T: SimdElement + PartialEq + std::fmt::Debug,
+    D: SimdDescriptor,
+    const N: usize,
+>(
+    d: D,
+    prev: &[T],
+    curr: &[T],
+    next: &[T],
+) {
+    let len = SimdVec::<T, D>::LEN;
+    let vp = SimdVec::load(d, prev);
+    let vc = SimdVec::load(d, curr);
+    let vn = SimdVec::load(d, next);
+
+    let mut out_r = vec![T::default(); len];
+    vc.slide_right::<N>(vp).store(&mut out_r);
+    for i in 0..len {
+        let exp = if i < N {
+            prev[len - N + i]
+        } else {
+            curr[i - N]
+        };
+        assert_eq!(out_r[i], exp, "slide_right N={N} lane={i} len={len}");
+    }
+
+    let mut out_l = vec![T::default(); len];
+    vc.slide_left::<N>(vn).store(&mut out_l);
+    for i in 0..len {
+        let exp = if i + N < len {
+            curr[i + N]
+        } else {
+            next[i + N - len]
+        };
+        assert_eq!(out_l[i], exp, "slide_left N={N} lane={i} len={len}");
+    }
+}
+
+macro_rules! check_slides_list {
+    ($d:expr, $t:ty, $d_ty:ty, $prev:expr, $curr:expr, $next:expr, [$($n:literal),* $(,)?]) => {{
+        $(check_slide_n::<$t, $d_ty, $n>($d, $prev, $curr, $next);)*
+    }};
+}
+
+fn check_slides_up_to_128b<D: SimdDescriptor>(d: D) {
+    let p8: Vec<u8> = (0..64).map(|i| (i + 1) as u8).collect();
+    let c8: Vec<u8> = (0..64).map(|i| (i + 101) as u8).collect();
+    let n8: Vec<u8> = (0..64).map(|i| (i + 201) as u8).collect();
+    check_slides_list!(
+        d,
+        u8,
+        D,
+        &p8,
+        &c8,
+        &n8,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
+
+    let p16: Vec<u16> = (0..32).map(|i| (0x100 + i) as u16).collect();
+    let c16: Vec<u16> = (0..32).map(|i| (0x200 + i) as u16).collect();
+    let n16: Vec<u16> = (0..32).map(|i| (0x300 + i) as u16).collect();
+    check_slides_list!(d, u16, D, &p16, &c16, &n16, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let p32: Vec<u32> = (0..16).map(|i| 0x1000_0000 + i as u32).collect();
+    let c32: Vec<u32> = (0..16).map(|i| 0x2000_0000 + i as u32).collect();
+    let n32: Vec<u32> = (0..16).map(|i| 0x3000_0000 + i as u32).collect();
+    check_slides_list!(d, u32, D, &p32, &c32, &n32, [0, 1, 2, 3, 4]);
+
+    let pi32: Vec<i32> = (0..16).map(|i| -1000 + i).collect();
+    let ci32: Vec<i32> = (0..16).map(|i| 2000 + i).collect();
+    let ni32: Vec<i32> = (0..16).map(|i| -3000 + i).collect();
+    check_slides_list!(d, i32, D, &pi32, &ci32, &ni32, [0, 1, 2, 3, 4]);
+
+    let p64: Vec<u64> = (0..8).map(|i| 0x0102_0304_0506_0700 + i).collect();
+    let c64: Vec<u64> = (0..8).map(|i| 0x1112_1314_1516_1700 + i).collect();
+    let n64: Vec<u64> = (0..8).map(|i| 0x2122_2324_2526_2700 + i).collect();
+    check_slides_list!(d, u64, D, &p64, &c64, &n64, [0, 1, 2]);
+}
+
+#[simd_test]
+fn test_slide_right_and_left<D: SimdDescriptor>(d: D) {
+    check_slides_up_to_128b(d);
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let len = U32Vec::<D>::LEN;
+        let mut prev = vec![0u32; len];
+        let mut curr = vec![0u32; len];
+        let mut next = vec![0u32; len];
+        for i in 0..len {
+            prev[i] = u.arbitrary()?;
+            curr[i] = u.arbitrary()?;
+            next[i] = u.arbitrary()?;
+        }
+        check_slides_list!(d, u32, D, &prev, &curr, &next, [0, 1, 2, 3, 4]);
+        Ok(())
+    });
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[test]
+fn test_slide_wide_avx_all_offsets() {
+    let Some(d) = crate::AvxDescriptor::new() else {
+        return;
+    };
+    d.call(|d| {
+        let p8: Vec<u8> = (0..32).map(|i| (i + 1) as u8).collect();
+        let c8: Vec<u8> = (0..32).map(|i| (i + 65) as u8).collect();
+        let n8: Vec<u8> = (0..32).map(|i| (i + 129) as u8).collect();
+        check_slides_list!(
+            d,
+            u8,
+            crate::AvxDescriptor,
+            &p8,
+            &c8,
+            &n8,
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+            ]
+        );
+        let p16: Vec<u16> = (0..16).map(|i| (0x100 + i) as u16).collect();
+        let c16: Vec<u16> = (0..16).map(|i| (0x200 + i) as u16).collect();
+        let n16: Vec<u16> = (0..16).map(|i| (0x300 + i) as u16).collect();
+        check_slides_list!(
+            d,
+            u16,
+            crate::AvxDescriptor,
+            &p16,
+            &c16,
+            &n16,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        let p32: Vec<u32> = (0..8).map(|i| 100 + i as u32).collect();
+        let c32: Vec<u32> = (0..8).map(|i| 200 + i as u32).collect();
+        let n32: Vec<u32> = (0..8).map(|i| 300 + i as u32).collect();
+        check_slides_list!(
+            d,
+            u32,
+            crate::AvxDescriptor,
+            &p32,
+            &c32,
+            &n32,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        let p64: Vec<u64> = (0..4).map(|i| 1000 + i).collect();
+        let c64: Vec<u64> = (0..4).map(|i| 2000 + i).collect();
+        let n64: Vec<u64> = (0..4).map(|i| 3000 + i).collect();
+        check_slides_list!(
+            d,
+            u64,
+            crate::AvxDescriptor,
+            &p64,
+            &c64,
+            &n64,
+            [0, 1, 2, 3, 4]
+        );
+    });
+}
+
+#[cfg(all(target_arch = "x86_64", any(feature = "avx512", feature = "avx512icl")))]
+fn check_slide_wide_512<D: SimdDescriptor>(d: D) {
+    let p8: Vec<u8> = (0..64).map(|i| (i + 1) as u8).collect();
+    let c8: Vec<u8> = (0..64).map(|i| (i + 65) as u8).collect();
+    let n8: Vec<u8> = (0..64).map(|i| (i + 129) as u8).collect();
+    check_slides_list!(
+        d,
+        u8,
+        D,
+        &p8,
+        &c8,
+        &n8,
+        [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+        ]
+    );
+    let p16: Vec<u16> = (0..32).map(|i| (0x100 + i) as u16).collect();
+    let c16: Vec<u16> = (0..32).map(|i| (0x200 + i) as u16).collect();
+    let n16: Vec<u16> = (0..32).map(|i| (0x300 + i) as u16).collect();
+    check_slides_list!(
+        d,
+        u16,
+        D,
+        &p16,
+        &c16,
+        &n16,
+        [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31, 32
+        ]
+    );
+    let p32: Vec<u32> = (0..16).map(|i| 100 + i as u32).collect();
+    let c32: Vec<u32> = (0..16).map(|i| 200 + i as u32).collect();
+    let n32: Vec<u32> = (0..16).map(|i| 300 + i as u32).collect();
+    check_slides_list!(
+        d,
+        u32,
+        D,
+        &p32,
+        &c32,
+        &n32,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
+    let p64: Vec<u64> = (0..8).map(|i| 1000 + i).collect();
+    let c64: Vec<u64> = (0..8).map(|i| 2000 + i).collect();
+    let n64: Vec<u64> = (0..8).map(|i| 3000 + i).collect();
+    check_slides_list!(d, u64, D, &p64, &c64, &n64, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[test]
+fn test_slide_wide_avx512_all_offsets() {
+    let Some(d) = crate::Avx512Descriptor::new() else {
+        return;
+    };
+    d.call(check_slide_wide_512);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512icl"))]
+#[test]
+fn test_slide_wide_avx512icl_all_offsets() {
+    let Some(d) = crate::Avx512IclDescriptor::new() else {
+        return;
+    };
+    d.call(check_slide_wide_512);
+}
+
+#[simd_test]
+fn test_madd_to_i32<D: SimdDescriptor>(d: D) {
+    let n16 = I16Vec::<D>::LEN;
+    let n32 = I32Vec::<D>::LEN;
+
+    // Explicit check of `(-32768, -32768)` wrapping to `i32::MIN` and boundary pairs.
+    let mut corner_a = vec![0i16; n16];
+    let mut corner_b = vec![0i16; n16];
+    let pairs: [(i16, i16, i16, i16); 4] = [
+        (i16::MIN, i16::MIN, i16::MIN, i16::MIN),
+        (i16::MAX, i16::MAX, i16::MAX, i16::MAX),
+        (i16::MIN, i16::MAX, i16::MIN, 1),
+        (-1, 1, 12345, -23456),
+    ];
+    for k in 0..n32 {
+        let (a0, b0, a1, b1) = pairs[k % pairs.len()];
+        corner_a[2 * k] = a0;
+        corner_b[2 * k] = b0;
+        corner_a[2 * k + 1] = a1;
+        corner_b[2 * k + 1] = b1;
+    }
+    let mut out = vec![0i32; n32];
+    I16Vec::load(d, &corner_a)
+        .madd_to_i32(I16Vec::load(d, &corner_b))
+        .store(&mut out);
+    assert_eq!(out[0], i32::MIN);
+    for k in 0..n32 {
+        let exp = (corner_a[2 * k] as i32 * corner_b[2 * k] as i32)
+            .wrapping_add(corner_a[2 * k + 1] as i32 * corner_b[2 * k + 1] as i32);
+        assert_eq!(out[k], exp, "corner pair k={k}");
+    }
+
+    let bnd = i16::boundary();
+    let a = fill_inputs(701, 4 * n16, &bnd, i16::from_rng);
+    let b = fill_inputs(702, 4 * n16, &bnd, i16::from_rng);
+    for chunk in (0..a.len()).step_by(n16) {
+        I16Vec::load(d, &a[chunk..])
+            .madd_to_i32(I16Vec::load(d, &b[chunk..]))
+            .store(&mut out);
+        for k in 0..n32 {
+            let exp = (a[chunk + 2 * k] as i32 * b[chunk + 2 * k] as i32)
+                .wrapping_add(a[chunk + 2 * k + 1] as i32 * b[chunk + 2 * k + 1] as i32);
+            assert_eq!(out[k], exp);
+        }
+    }
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let mut va = vec![0i16; n16];
+        let mut vb = vec![0i16; n16];
+        for i in 0..n16 {
+            va[i] = u.arbitrary()?;
+            vb[i] = u.arbitrary()?;
+        }
+        I16Vec::load(d, &va)
+            .madd_to_i32(I16Vec::load(d, &vb))
+            .store(&mut out);
+        for k in 0..n32 {
+            let exp = (va[2 * k] as i32 * vb[2 * k] as i32)
+                .wrapping_add(va[2 * k + 1] as i32 * vb[2 * k + 1] as i32);
+            assert_eq!(out[k], exp);
+        }
+        Ok(())
+    });
+}
+
+macro_rules! check_int_reductions {
+    ($d:expr, $t:ty, $d_ty:ty, $seed:expr) => {{
+        let len = SimdVec::<$t, $d_ty>::LEN;
+        assert_eq!(SimdVec::<$t, $d_ty>::zero($d).reduce_add(), 0);
+        assert_eq!(SimdVec::<$t, $d_ty>::zero($d).reduce_or(), 0);
+        assert_eq!(SimdVec::<$t, $d_ty>::zero($d).reduce_and(), 0);
+        assert_eq!(SimdVec::<$t, $d_ty>::splat($d, !0).reduce_or(), !0);
+        assert_eq!(SimdVec::<$t, $d_ty>::splat($d, !0).reduce_and(), !0);
+
+        for lane in 0..len {
+            for bit in 0..<$t>::BITS {
+                let val = (1 as $t).wrapping_shl(bit);
+                let mut only_one = vec![0 as $t; len];
+                only_one[lane] = val;
+                let v = SimdVec::<$t, $d_ty>::load($d, &only_one);
+                assert_eq!(v.reduce_add(), val, "add lane={lane} bit={bit}");
+                assert_eq!(v.reduce_or(), val, "or lane={lane} bit={bit}");
+                assert_eq!(
+                    v.reduce_and(),
+                    if len == 1 { val } else { 0 },
+                    "and lane={lane} bit={bit}"
+                );
+
+                let mut all_but_one = vec![!0 as $t; len];
+                all_but_one[lane] = !val;
+                let vn = SimdVec::<$t, $d_ty>::load($d, &all_but_one);
+                assert_eq!(vn.reduce_and(), !val, "and-clear lane={lane} bit={bit}");
+            }
+        }
+
+        let bnd = <$t>::boundary();
+        let inputs = fill_inputs($seed, 4 * len, &bnd, <$t>::from_rng);
+        for chunk in inputs.chunks_exact(len) {
+            let v = SimdVec::<$t, $d_ty>::load($d, chunk);
+            let exp_add = chunk.iter().copied().fold(0 as $t, <$t>::wrapping_add);
+            let exp_or = chunk.iter().copied().fold(0 as $t, |a, b| a | b);
+            let exp_and = chunk.iter().copied().fold(!0 as $t, |a, b| a & b);
+            assert_eq!(v.reduce_add(), exp_add);
+            assert_eq!(v.reduce_or(), exp_or);
+            assert_eq!(v.reduce_and(), exp_and);
+        }
+
+        #[cfg(not(miri))]
+        arbtest::arbtest(|u| {
+            let mut buf = vec![0 as $t; len];
+            for slot in &mut buf {
+                *slot = u.arbitrary()?;
+            }
+            let v = SimdVec::<$t, $d_ty>::load($d, &buf);
+            assert_eq!(
+                v.reduce_add(),
+                buf.iter().copied().fold(0 as $t, <$t>::wrapping_add)
+            );
+            assert_eq!(
+                v.reduce_or(),
+                buf.iter().copied().fold(0 as $t, |a, b| a | b)
+            );
+            assert_eq!(
+                v.reduce_and(),
+                buf.iter().copied().fold(!0 as $t, |a, b| a & b)
+            );
+            Ok(())
+        });
+    }};
+}
+
+fn generic_sum<T: ArithElement, D: SimdDescriptor>(v: SimdVec<T, D>) -> T {
+    v.reduce_add()
+}
+
+#[simd_test]
+fn test_reductions_and_prefetch<D: SimdDescriptor>(d: D) {
+    check_int_reductions!(d, i8, D, 801);
+    check_int_reductions!(d, u8, D, 802);
+    check_int_reductions!(d, i16, D, 803);
+    check_int_reductions!(d, u16, D, 804);
+    check_int_reductions!(d, i32, D, 805);
+    check_int_reductions!(d, u32, D, 806);
+    check_int_reductions!(d, i64, D, 807);
+    check_int_reductions!(d, u64, D, 808);
+
+    // Float `reduce_add` (including through generic `T: ArithElement`).
+    let f32s: Vec<f32> = (0..F32Vec::<D>::LEN)
+        .map(|i| (i as f32) * 1.5 - 3.0)
+        .collect();
+    let exp32: f32 = f32s.iter().sum();
+    let got32 = generic_sum(F32Vec::load(d, &f32s));
+    assert!((got32 - exp32).abs() <= 1e-5, "got32={got32} exp32={exp32}");
+
+    let f64s: Vec<f64> = (0..F64Vec::<D>::LEN)
+        .map(|i| (i as f64) * 2.25 - 1.5)
+        .collect();
+    let exp64: f64 = f64s.iter().sum();
+    let got64 = generic_sum(F64Vec::load(d, &f64s));
+    assert!(
+        (got64 - exp64).abs() <= 1e-12,
+        "got64={got64} exp64={exp64}"
+    );
+
+    // Prefetch helpers: ZST, single-cacheline, multi-cacheline, unsized slices, and inside `d.call`.
+    let zst = ();
+    let empty_arr = [0u8; 0];
+    let scalar = 42u64;
+    let line = [7u8; 64];
+    #[repr(C)]
+    struct Big([u8; 300]);
+    let big = Big([0xAB; 300]);
+
+    d.prefetch_t0(&zst);
+    d.prefetch_et0(&zst);
+    d.prefetch_t0(&empty_arr);
+    d.prefetch_et0(&empty_arr);
+    d.prefetch_t0(&scalar);
+    d.prefetch_et0(&scalar);
+    d.prefetch_t0(&line);
+    d.prefetch_et0(&line);
+    d.prefetch_t0(&big);
+    d.prefetch_et0(&big);
+    d.prefetch_t0(&big.0[..]);
+    d.prefetch_et0(&big.0[..0]);
+
+    let scalar_ops = d.call(|d| {
+        d.prefetch_t0(&big);
+        d.prefetch_et0(&line);
+        let x = std::hint::black_box(0x0010_0800u64);
+        (
+            x.trailing_zeros(),
+            x.leading_zeros(),
+            x >> std::hint::black_box(5),
+        )
+    });
+    assert_eq!(scalar_ops, (11, 43, 0x0010_0800u64 >> 5));
+}
+
 #[test]
 fn test_simd_dispatch_descriptors_and_cold() {
     #[crate::simd_dispatch(dispatch_selected, descriptors = [Avx512, Avx, Neon, Simd128])]
@@ -1428,6 +1942,276 @@ fn test_simd_dispatch_descriptors_and_cold() {
     assert!(cold_out >= 21);
 
     assert_eq!(dispatch_emu_only(7), (16, true, 21));
+}
+
+fn mask_from_bits<W, T, D>(d: D, bits: u64, zero: T, one: T) -> SimdMask<W, D>
+where
+    W: MaskWidth,
+    T: SimdElement + ComparableElement<Mask = W>,
+    D: SimdDescriptor,
+{
+    let len = SimdVec::<T, D>::LEN;
+    let buf: Vec<T> = (0..len)
+        .map(|i| if ((bits >> i) & 1) != 0 { one } else { zero })
+        .collect();
+    SimdVec::load(d, &buf).eq(SimdVec::splat(d, one))
+}
+
+macro_rules! check_ge_le_for_int {
+    ($d:expr, $t:ty, $d_ty:ty, $seed:expr) => {{
+        let msb: $t = (1 as $t).wrapping_shl(<$t>::BITS - 1);
+        let corners = [
+            0 as $t,
+            1 as $t,
+            !(0 as $t),
+            <$t>::MIN,
+            <$t>::MAX,
+            <$t>::MIN.wrapping_add(1),
+            <$t>::MAX.wrapping_sub(1),
+            msb,
+            msb.wrapping_sub(1),
+        ];
+        let len = SimdVec::<$t, $d_ty>::LEN;
+        let full = if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+
+        for &x in &corners {
+            let vx = SimdVec::<$t, $d_ty>::splat($d, x);
+            for &y in &corners {
+                let vy = SimdVec::<$t, $d_ty>::splat($d, y);
+                assert_eq!(
+                    vx.ge(vy).to_bitmask(),
+                    if x >= y { full } else { 0 },
+                    "splat ge x={x:?} y={y:?}"
+                );
+                assert_eq!(
+                    vx.le(vy).to_bitmask(),
+                    if x <= y { full } else { 0 },
+                    "splat le x={x:?} y={y:?}"
+                );
+            }
+        }
+
+        let bnd = <$t>::boundary();
+        let a = fill_inputs($seed, 4 * len, &bnd, <$t>::from_rng);
+        let b = fill_inputs($seed ^ 0xA5A5_5A5A_1234_5678, 4 * len, &bnd, <$t>::from_rng);
+        for (ca, cb) in a.chunks_exact(len).zip(b.chunks_exact(len)) {
+            let va = SimdVec::<$t, $d_ty>::load($d, ca);
+            let vb = SimdVec::<$t, $d_ty>::load($d, cb);
+            let exp_ge: u64 = ca
+                .iter()
+                .zip(cb)
+                .enumerate()
+                .fold(0u64, |acc, (i, (x, y))| acc | ((u64::from(x >= y)) << i));
+            let exp_le: u64 = ca
+                .iter()
+                .zip(cb)
+                .enumerate()
+                .fold(0u64, |acc, (i, (x, y))| acc | ((u64::from(x <= y)) << i));
+            assert_eq!(va.ge(vb).to_bitmask(), exp_ge);
+            assert_eq!(va.le(vb).to_bitmask(), exp_le);
+        }
+
+        #[cfg(not(miri))]
+        arbtest::arbtest(|u| {
+            let mut va_buf = vec![0 as $t; len];
+            let mut vb_buf = vec![0 as $t; len];
+            for i in 0..len {
+                va_buf[i] = u.arbitrary()?;
+                vb_buf[i] = u.arbitrary()?;
+            }
+            let va = SimdVec::<$t, $d_ty>::load($d, &va_buf);
+            let vb = SimdVec::<$t, $d_ty>::load($d, &vb_buf);
+            let exp_ge: u64 = va_buf
+                .iter()
+                .zip(&vb_buf)
+                .enumerate()
+                .fold(0u64, |acc, (i, (x, y))| acc | ((u64::from(x >= y)) << i));
+            let exp_le: u64 = va_buf
+                .iter()
+                .zip(&vb_buf)
+                .enumerate()
+                .fold(0u64, |acc, (i, (x, y))| acc | ((u64::from(x <= y)) << i));
+            assert_eq!(va.ge(vb).to_bitmask(), exp_ge);
+            assert_eq!(va.le(vb).to_bitmask(), exp_le);
+            Ok(())
+        });
+    }};
+}
+
+#[simd_test]
+fn test_ge_le_int<D: SimdDescriptor>(d: D) {
+    check_ge_le_for_int!(d, i8, D, 1001);
+    check_ge_le_for_int!(d, u8, D, 1002);
+    check_ge_le_for_int!(d, i16, D, 1003);
+    check_ge_le_for_int!(d, u16, D, 1004);
+    check_ge_le_for_int!(d, i32, D, 1005);
+    check_ge_le_for_int!(d, u32, D, 1006);
+    check_ge_le_for_int!(d, i64, D, 1007);
+    check_ge_le_for_int!(d, u64, D, 1008);
+}
+
+fn check_ge_le_for_float<T, D: SimdDescriptor>(d: D, special: &[T])
+where
+    T: TestScalar + FloatElement + PartialOrd,
+    T::Mask: MaskPack4,
+{
+    let len = SimdVec::<T, D>::LEN;
+    let n = special.len();
+    let pairs: Vec<(T, T)> = special
+        .iter()
+        .flat_map(|&x| special.iter().map(move |&y| (x, y)))
+        .collect();
+    for chunk in pairs.chunks(len) {
+        let mut a = vec![special[0]; len];
+        let mut b = vec![special[0]; len];
+        for (i, &(x, y)) in chunk.iter().enumerate() {
+            a[i] = x;
+            b[i] = y;
+        }
+        let va = SimdVec::load(d, &a);
+        let vb = SimdVec::load(d, &b);
+        let ge = va.ge(vb);
+        let le = va.le(vb);
+        let exp_ge: u64 = a
+            .iter()
+            .zip(&b)
+            .enumerate()
+            .fold(0u64, |acc, (i, (x, y))| acc | (u64::from(x >= y) << i));
+        let exp_le: u64 = a
+            .iter()
+            .zip(&b)
+            .enumerate()
+            .fold(0u64, |acc, (i, (x, y))| acc | (u64::from(x <= y) << i));
+        assert_eq!(ge.to_bitmask(), exp_ge);
+        assert_eq!(le.to_bitmask(), exp_le);
+        assert_eq!(
+            ge.first_true(),
+            (0..len).find(|&i| a[i] >= b[i]).unwrap_or(len)
+        );
+        assert_eq!(
+            ge.first_false(),
+            (0..len)
+                .find(|&i| {
+                    let g = a[i] >= b[i];
+                    !g
+                })
+                .unwrap_or(len)
+        );
+        assert_eq!(
+            le.last_true(),
+            (0..len).rfind(|&i| a[i] <= b[i]).unwrap_or(len)
+        );
+        assert_eq!(
+            le.last_false(),
+            (0..len)
+                .rfind(|&i| {
+                    let l = a[i] <= b[i];
+                    !l
+                })
+                .unwrap_or(len)
+        );
+    }
+
+    // Exercise float mask `to_bitmask_2` and `to_bitmask_4` on non-trivial special pairs.
+    let mut v0_buf = vec![special[0]; len];
+    let k = len.min(n);
+    v0_buf[..k].copy_from_slice(&special[..k]);
+    let v0 = SimdVec::load(d, &v0_buf);
+    let v1_buf: Vec<T> = special.iter().copied().rev().cycle().take(len).collect();
+    let v1 = SimdVec::load(d, &v1_buf);
+    let m0 = v0.ge(v1);
+    let m1 = v1.ge(v0);
+    let m2 = v0.le(v1);
+    let m3 = v1.le(v0);
+    assert_eq!(
+        m0.to_bitmask_2(m1),
+        m0.to_bitmask() | (m1.to_bitmask() << len)
+    );
+    assert_eq!(
+        m0.to_bitmask_4(m1, m2, m3),
+        m0.to_bitmask()
+            | (m1.to_bitmask() << len)
+            | (m2.to_bitmask() << (2 * len))
+            | (m3.to_bitmask() << (3 * len))
+    );
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let mut a = vec![special[0]; len];
+        let mut b = vec![special[0]; len];
+        for i in 0..len {
+            let pick_a: usize = u.int_in_range(0..=n)?;
+            let pick_b: usize = u.int_in_range(0..=n)?;
+            a[i] = if pick_a < n {
+                special[pick_a]
+            } else {
+                T::boundary()[i % T::boundary().len()]
+            };
+            b[i] = if pick_b < n {
+                special[pick_b]
+            } else {
+                T::boundary()[(i + 3) % T::boundary().len()]
+            };
+        }
+        let va = SimdVec::load(d, &a);
+        let vb = SimdVec::load(d, &b);
+        let exp_ge: u64 = a
+            .iter()
+            .zip(&b)
+            .enumerate()
+            .fold(0u64, |acc, (i, (x, y))| acc | (u64::from(x >= y) << i));
+        let exp_le: u64 = a
+            .iter()
+            .zip(&b)
+            .enumerate()
+            .fold(0u64, |acc, (i, (x, y))| acc | (u64::from(x <= y) << i));
+        assert_eq!(va.ge(vb).to_bitmask(), exp_ge);
+        assert_eq!(va.le(vb).to_bitmask(), exp_le);
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_ge_le_float<D: SimdDescriptor>(d: D) {
+    let f32_special = [
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7FC0_0001),
+        f32::NEG_INFINITY,
+        f32::MIN,
+        -1.5,
+        -f32::from_bits(1),
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        0.5,
+        1.5,
+        f32::MAX,
+        f32::INFINITY,
+    ];
+    check_ge_le_for_float::<f32, D>(d, &f32_special);
+
+    let f64_special = [
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7FF8_0000_0000_0001),
+        f64::NEG_INFINITY,
+        f64::MIN,
+        -2.25,
+        -f64::from_bits(1),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        0.75,
+        2.25,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+    check_ge_le_for_float::<f64, D>(d, &f64_special);
 }
 
 #[test]
@@ -1587,4 +2371,199 @@ fn test_table_lookup_nibbles<D: SimdDescriptor>(d: D) {
             assert_eq!(out_hi_m[i], multi_tbl_vec[block_base + hi_nib]);
         }
     }
+}
+
+fn check_mask_scan_width<W, T, D>(d: D, zero: T, one: T)
+where
+    W: MaskWidth,
+    T: SimdElement + ComparableElement<Mask = W>,
+    D: SimdDescriptor,
+{
+    let len = SimdMask::<W, D>::LEN;
+    let full = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+
+    let check = |bits: u64, ctx: &str| {
+        let m = mask_from_bits::<W, T, D>(d, bits, zero, one);
+        let exp_ft = (0..len).find(|&i| ((bits >> i) & 1) != 0).unwrap_or(len);
+        let exp_ff = (0..len).find(|&i| ((bits >> i) & 1) == 0).unwrap_or(len);
+        let exp_lt = (0..len).rfind(|&i| ((bits >> i) & 1) != 0).unwrap_or(len);
+        let exp_lf = (0..len).rfind(|&i| ((bits >> i) & 1) == 0).unwrap_or(len);
+        assert_eq!(
+            m.first_true(),
+            exp_ft,
+            "{ctx} first_true bits={bits:#x} len={len}"
+        );
+        assert_eq!(
+            m.first_false(),
+            exp_ff,
+            "{ctx} first_false bits={bits:#x} len={len}"
+        );
+        assert_eq!(
+            m.last_true(),
+            exp_lt,
+            "{ctx} last_true bits={bits:#x} len={len}"
+        );
+        assert_eq!(
+            m.last_false(),
+            exp_lf,
+            "{ctx} last_false bits={bits:#x} len={len}"
+        );
+    };
+
+    check(0, "all_false");
+    check(full, "all_true");
+    for k in 0..len {
+        check(1u64 << k, "single_true");
+        check(full ^ (1u64 << k), "single_false");
+    }
+    let key_indices = [0, 1, len / 2 - 1, len / 2, len - 2, len - 1];
+    for (ai, &i) in key_indices.iter().enumerate() {
+        for &j in &key_indices[ai + 1..] {
+            if i < j && j < len {
+                let pair = (1u64 << i) | (1u64 << j);
+                check(pair, "pair_true");
+                check(full ^ pair, "pair_false");
+            }
+        }
+    }
+    #[cfg(not(miri))]
+    for i in 0..len {
+        for j in (i + 1)..len {
+            let pair = (1u64 << i) | (1u64 << j);
+            check(pair, "pair_true");
+            check(full ^ pair, "pair_false");
+        }
+    }
+    for pat in [
+        0x5555_5555_5555_5555u64,
+        0xAAAA_AAAA_AAAA_AAAAu64,
+        0xF00F_0FF0_C33C_3CC3u64,
+        0x0000_0000_FFFF_0000u64,
+        0x0001_0000_8000_0000u64,
+    ] {
+        check(pat & full, "pattern");
+    }
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let bits = u.arbitrary::<u64>()? & full;
+        check(bits, "arb");
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_mask_scan<D: SimdDescriptor>(d: D) {
+    check_mask_scan_width::<W8, u8, D>(d, 0, 1);
+    check_mask_scan_width::<W16, u16, D>(d, 0, 1);
+    check_mask_scan_width::<W32, u32, D>(d, 0, 1);
+    check_mask_scan_width::<W64, u64, D>(d, 0, 1);
+}
+
+fn check_pack2<W, T, D>(d: D, zero: T, one: T)
+where
+    W: MaskPack2,
+    T: SimdElement + ComparableElement<Mask = W>,
+    D: SimdDescriptor,
+{
+    let len = SimdMask::<W, D>::LEN;
+    let full = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+
+    let check = |b0: u64, b1: u64, ctx: &str| {
+        let m0 = mask_from_bits::<W, T, D>(d, b0, zero, one);
+        let m1 = mask_from_bits::<W, T, D>(d, b1, zero, one);
+        let expected = (b0 & full) | ((b1 & full) << len);
+        assert_eq!(m0.to_bitmask_2(m1), expected, "{ctx} len={len}");
+    };
+
+    check(0, 0, "zeros");
+    check(full, full, "ones");
+    check(full, 0, "hi_zero");
+    check(0, full, "lo_zero");
+    for k in 0..len {
+        check(1u64 << k, 0, "single_0");
+        check(0, 1u64 << k, "single_1");
+        check(1u64 << k, 1u64 << (len - 1 - k), "diag");
+    }
+    check(
+        0x5555_5555_5555_5555u64 & full,
+        0xAAAA_AAAA_AAAA_AAAAu64 & full,
+        "alt",
+    );
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let b0 = u.arbitrary::<u64>()? & full;
+        let b1 = u.arbitrary::<u64>()? & full;
+        check(b0, b1, "arb");
+        Ok(())
+    });
+}
+
+fn check_pack4<W, T, D>(d: D, zero: T, one: T)
+where
+    W: MaskPack4,
+    T: SimdElement + ComparableElement<Mask = W>,
+    D: SimdDescriptor,
+{
+    let len = SimdMask::<W, D>::LEN;
+    let full = (1u64 << len) - 1;
+
+    let check = |b0: u64, b1: u64, b2: u64, b3: u64, ctx: &str| {
+        let m0 = mask_from_bits::<W, T, D>(d, b0, zero, one);
+        let m1 = mask_from_bits::<W, T, D>(d, b1, zero, one);
+        let m2 = mask_from_bits::<W, T, D>(d, b2, zero, one);
+        let m3 = mask_from_bits::<W, T, D>(d, b3, zero, one);
+        let expected = (b0 & full)
+            | ((b1 & full) << len)
+            | ((b2 & full) << (2 * len))
+            | ((b3 & full) << (3 * len));
+        assert_eq!(m0.to_bitmask_4(m1, m2, m3), expected, "{ctx} len={len}");
+    };
+
+    check(0, 0, 0, 0, "zeros");
+    check(full, full, full, full, "ones");
+    check(full, 0, full, 0, "checker_a");
+    check(0, full, 0, full, "checker_b");
+    for k in 0..len {
+        let bit = 1u64 << k;
+        check(bit, 0, 0, 0, "single_0");
+        check(0, bit, 0, 0, "single_1");
+        check(0, 0, bit, 0, "single_2");
+        check(0, 0, 0, bit, "single_3");
+    }
+    check(
+        0x5555 & full,
+        0xAAAA & full,
+        0x3333 & full,
+        0xCCCC & full,
+        "mixed_patterns",
+    );
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let b0 = u.arbitrary::<u64>()? & full;
+        let b1 = u.arbitrary::<u64>()? & full;
+        let b2 = u.arbitrary::<u64>()? & full;
+        let b3 = u.arbitrary::<u64>()? & full;
+        check(b0, b1, b2, b3, "arb");
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_mask_pack_2_4<D: SimdDescriptor>(d: D) {
+    check_pack2::<W16, u16, D>(d, 0, 1);
+    check_pack2::<W32, u32, D>(d, 0, 1);
+    check_pack2::<W64, u64, D>(d, 0, 1);
+    check_pack4::<W32, u32, D>(d, 0, 1);
+    check_pack4::<W64, u64, D>(d, 0, 1);
 }

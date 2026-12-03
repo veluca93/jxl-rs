@@ -42,6 +42,20 @@ def fn_op(path):
   return lambda *args: call_fn(path, args)
 
 
+def fold_u64_expr(init_expr, op_sym, t, w):
+  if w == 64:
+    return init_expr if t == "u64" else f"({init_expr}) as {t}"
+  steps = [f"let q = {init_expr};"]
+  if w <= 32:
+    steps.append(f"let q = q {op_sym} (q >> 32);")
+  if w <= 16:
+    steps.append(f"let q = q {op_sym} (q >> 16);")
+  if w == 8:
+    steps.append(f"let q = q {op_sym} (q >> 8);")
+  steps.append(f"q as {t}")
+  return " ".join(steps)
+
+
 def x86_common(bits):
   """Returns the backend spec dictionary for 128/256/512-bit x86_64 ISAs."""
   prefix = {128: "_mm", 256: "_mm256", 512: "_mm512"}[bits]
@@ -100,6 +114,9 @@ def x86_common(bits):
     mov8_all = "== 0xFFFF" if bits == 128 else "== -1"
     ps_all = "== 0xF" if bits == 128 else "== 0xFF"
     pd_all = "== 0x3" if bits == 128 else "== 0xF"
+    m_ty = "u16" if bits == 128 else "u32"
+    max_bit = 15 if bits == 128 else 31
+    l8, l16, l32, l64 = w_bytes, w_bytes // 2, w_bytes // 4, w_bytes // 8
     masks["W8"] = {
         "raw": ir,
         "and": lambda a, b: f"{prefix}_and_{si}({a}, {b})",
@@ -109,8 +126,42 @@ def x86_common(bits):
         "andnot": lambda a, b: f"{prefix}_andnot_{si}({a}, {b})",
         "all": lambda a: f"{prefix}_movemask_epi8({a}) {mov8_all}",
         "any": lambda a: f"{prefix}_movemask_epi8({a}) != 0",
+        "bitmask": lambda a: f"{prefix}_movemask_epi8({a}) as u32 as u64",
+        "first_true": lambda a: f"({prefix}_movemask_epi8({a}) as {m_ty}).trailing_zeros() as usize",
+        "first_false": lambda a: f"(!({prefix}_movemask_epi8({a}) as {m_ty})).trailing_zeros() as usize",
+        "last_true": lambda a: (
+            f"let m = {prefix}_movemask_epi8({a}) as {m_ty}; "
+            f"if m == 0 {{ {l8} }} else {{ ({max_bit} - m.leading_zeros()) as usize }}"
+        ),
+        "last_false": lambda a: (
+            f"let inv = !({prefix}_movemask_epi8({a}) as {m_ty}); "
+            f"if inv == 0 {{ {l8} }} else {{ ({max_bit} - inv.leading_zeros()) as usize }}"
+        ),
     }
     masks["W16"] = dict(masks["W8"])
+    masks["W16"]["first_true"] = (
+        lambda a: f"(({prefix}_movemask_epi8({a}) as {m_ty}).trailing_zeros() as usize) >> 1"
+    )
+    masks["W16"]["first_false"] = (
+        lambda a: f"((!({prefix}_movemask_epi8({a}) as {m_ty})).trailing_zeros() as usize) >> 1"
+    )
+    masks["W16"]["last_true"] = lambda a: (
+        f"let m = {prefix}_movemask_epi8({a}) as {m_ty}; "
+        f"if m == 0 {{ {l16} }} else {{ (({max_bit} - m.leading_zeros()) as usize) >> 1 }}"
+    )
+    masks["W16"]["last_false"] = lambda a: (
+        f"let inv = !({prefix}_movemask_epi8({a}) as {m_ty}); "
+        f"if inv == 0 {{ {l16} }} else {{ (({max_bit} - inv.leading_zeros()) as usize) >> 1 }}"
+    )
+    if bits == 128:
+      masks["W16"]["bitmask"] = (
+          lambda a: f"_mm_movemask_epi8(_mm_packs_epi16({a}, _mm_setzero_si128())) as u32 as u64"
+      )
+    else:
+      masks["W16"]["bitmask"] = lambda a: (
+          "_mm256_movemask_epi8(_mm256_permute4x64_epi64::<0xD8>("
+          f"_mm256_packs_epi16({a}, _mm256_setzero_si256()))) as u32 as u64"
+      )
     masks["W32"] = {
         "raw": f32r,
         "and": lambda a, b: f"{prefix}_and_ps({a}, {b})",
@@ -122,6 +173,17 @@ def x86_common(bits):
         "andnot": lambda a, b: f"{prefix}_andnot_ps({a}, {b})",
         "all": lambda a: f"{prefix}_movemask_ps({a}) {ps_all}",
         "any": lambda a: f"{prefix}_movemask_ps({a}) != 0",
+        "bitmask": lambda a: f"{prefix}_movemask_ps({a}) as u32 as u64",
+        "first_true": lambda a: f"(({prefix}_movemask_ps({a}) as u32) | (1u32 << {l32})).trailing_zeros() as usize",
+        "first_false": lambda a: f"(!({prefix}_movemask_ps({a}) as u32)).trailing_zeros() as usize",
+        "last_true": lambda a: (
+            f"let m = {prefix}_movemask_ps({a}) as u32; "
+            f"if m == 0 {{ {l32} }} else {{ (31 - m.leading_zeros()) as usize }}"
+        ),
+        "last_false": lambda a: (
+            f"let inv = (!({prefix}_movemask_ps({a}) as u32)) & ((1u32 << {l32}) - 1); "
+            f"if inv == 0 {{ {l32} }} else {{ (31 - inv.leading_zeros()) as usize }}"
+        ),
     }
     masks["W64"] = {
         "raw": f64r,
@@ -134,9 +196,20 @@ def x86_common(bits):
         "andnot": lambda a, b: f"{prefix}_andnot_pd({a}, {b})",
         "all": lambda a: f"{prefix}_movemask_pd({a}) {pd_all}",
         "any": lambda a: f"{prefix}_movemask_pd({a}) != 0",
+        "bitmask": lambda a: f"{prefix}_movemask_pd({a}) as u32 as u64",
+        "first_true": lambda a: f"(({prefix}_movemask_pd({a}) as u32) | (1u32 << {l64})).trailing_zeros() as usize",
+        "first_false": lambda a: f"(!({prefix}_movemask_pd({a}) as u32)).trailing_zeros() as usize",
+        "last_true": lambda a: (
+            f"let m = {prefix}_movemask_pd({a}) as u32; "
+            f"if m == 0 {{ {l64} }} else {{ (31 - m.leading_zeros()) as usize }}"
+        ),
+        "last_false": lambda a: (
+            f"let inv = (!({prefix}_movemask_pd({a}) as u32)) & ((1u32 << {l64}) - 1); "
+            f"if inv == 0 {{ {l64} }} else {{ (31 - inv.leading_zeros()) as usize }}"
+        ),
     }
   else:
-    for wn, mt in [("W8", "u64"), ("W16", "u32"), ("W32", "u16"), ("W64", "u8")]:
+    for wn, mt, ml in [("W8", "u64", 64), ("W16", "u32", 32), ("W32", "u16", 16), ("W64", "u8", 8)]:
       masks[wn] = {
           "raw": mt,
           "and": lambda a, b: f"{a} & {b}",
@@ -146,6 +219,16 @@ def x86_common(bits):
           "andnot": lambda a, b: f"(!{a}) & {b}",
           "all": lambda a, mt=mt: f"{a} == {mt}::MAX",
           "any": lambda a: f"{a} != 0",
+          "bitmask": (lambda a: a) if wn == "W8" else (lambda a: f"{a} as u64"),
+          "first_true": lambda a: f"{a}.trailing_zeros() as usize",
+          "first_false": lambda a: f"(!{a}).trailing_zeros() as usize",
+          "last_true": lambda a, ml=ml: (
+              f"if {a} == 0 {{ {ml} }} else {{ ({ml - 1} - {a}.leading_zeros()) as usize }}"
+          ),
+          "last_false": lambda a, ml=ml: (
+              f"let inv = !{a}; "
+              f"if inv == 0 {{ {ml} }} else {{ ({ml - 1} - inv.leading_zeros()) as usize }}"
+          ),
       }
 
   types = {}
@@ -246,6 +329,35 @@ def x86_common(bits):
       fma = fn_op(f"{prefix}_fmadd_{sfx}")
       fnma = fn_op(f"{prefix}_fnmadd_{sfx}")
 
+    if wbits == 32:
+      radd_tail = "let s = _mm_add_ps(v, _mm_movehl_ps(v, v)); _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s)))"
+      if bits == 128:
+        radd = lambda a, rt=radd_tail: f"let v = {a}; {rt}"
+      elif bits == 256:
+        radd = lambda a, rt=radd_tail: (
+            f"let v = _mm_add_ps(_mm256_castps256_ps128({a}), _mm256_extractf128_ps::<1>({a})); {rt}"
+        )
+      else:
+        radd = lambda a, rt=radd_tail: (
+            f"let v256 = _mm256_add_ps(_mm512_castps512_ps256({a}), "
+            f"_mm512_extractf32x8_ps::<1>({a})); "
+            f"let v = _mm_add_ps(_mm256_castps256_ps128(v256), _mm256_extractf128_ps::<1>(v256)); {rt}"
+        )
+    else:
+      if bits == 128:
+        radd = lambda a: f"_mm_cvtsd_f64(_mm_add_sd({a}, _mm_unpackhi_pd({a}, {a})))"
+      elif bits == 256:
+        radd = lambda a: (
+            f"let v = _mm_add_pd(_mm256_castpd256_pd128({a}), _mm256_extractf128_pd::<1>({a})); "
+            "_mm_cvtsd_f64(_mm_add_sd(v, _mm_unpackhi_pd(v, v)))"
+        )
+      else:
+        radd = lambda a: (
+            f"let v256 = _mm256_add_pd(_mm512_castpd512_pd256({a}), _mm512_extractf64x4_pd::<1>({a})); "
+            "let v = _mm_add_pd(_mm256_castpd256_pd128(v256), _mm256_extractf128_pd::<1>(v256)); "
+            "_mm_cvtsd_f64(_mm_add_sd(v, _mm_unpackhi_pd(v, v)))"
+        )
+
     return {
         "raw": vr,
         "lanes": w_bytes // (wbits // 8),
@@ -272,6 +384,7 @@ def x86_common(bits):
         "zsel": zsel,
         "add": fn_op(f"{prefix}_add_{sfx}"),
         "sub": fn_op(f"{prefix}_sub_{sfx}"),
+        "radd": radd,
         "mul": fn_op(f"{prefix}_mul_{sfx}"),
         "neg": neg,
         "abs": abs_op,
@@ -483,6 +596,59 @@ def x86_common(bits):
             f"{set64}((0x8000_0000_0000_0000u64.checked_shr(AMOUNT).unwrap_or(0)) as i64))"
         )
 
+    def fold_si_128(a, op128, op256):
+      if bits == 128:
+        return "", a
+      if bits == 256:
+        return (
+            f"let v = {op128}(_mm256_castsi256_si128({a}), _mm256_extracti128_si256::<1>({a})); ",
+            "v",
+        )
+      return (
+          f"let v256 = {op256}(_mm512_castsi512_si256({a}), _mm512_extracti64x4_epi64::<1>({a})); "
+          f"let v = {op128}(_mm256_castsi256_si128(v256), _mm256_extracti128_si256::<1>(v256)); ",
+          "v",
+      )
+
+    def make_int_radd(t, w):
+      def op(a):
+        pre, v = fold_si_128(a, f"_mm_add_epi{w}", f"_mm256_add_epi{w}")
+        if w == 8:
+          return (
+              f"{pre}let s = _mm_sad_epu8({v}, _mm_setzero_si128()); "
+              f"(_mm_cvtsi128_si64(s).wrapping_add(_mm_extract_epi64::<1>(s))) as {t}"
+          )
+        if w == 16:
+          cast_tail = "" if t == "u16" else " as i16"
+          return (
+              f"{pre}let s = _mm_add_epi16({v}, _mm_shuffle_epi32::<0x4E>({v})); "
+              "let s = _mm_add_epi16(s, _mm_shuffle_epi32::<0xB1>(s)); "
+              "let x = _mm_cvtsi128_si32(s) as u32; "
+              f"(x as u16).wrapping_add((x >> 16) as u16){cast_tail}"
+          )
+        if w == 32:
+          cast_tail = "" if t == "i32" else " as u32"
+          return (
+              f"{pre}let s = _mm_add_epi32({v}, _mm_shuffle_epi32::<0x4E>({v})); "
+              "let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0xB1>(s)); "
+              f"_mm_cvtsi128_si32(s){cast_tail}"
+          )
+        cast_tail = "" if t == "i64" else " as u64"
+        return (
+            f"{pre}let s = _mm_add_epi64({v}, _mm_unpackhi_epi64({v}, {v})); "
+            f"_mm_cvtsi128_si64(s){cast_tail}"
+        )
+
+      return op
+
+    def make_int_rbit(t, w, op_name, op_sym):
+      def op(a):
+        pre, v = fold_si_128(a, f"_mm_{op_name}_si128", f"_mm256_{op_name}_si256")
+        init = f"(_mm_cvtsi128_si64({v}) {op_sym} _mm_extract_epi64::<1>({v})) as u64"
+        return f"{pre}{fold_u64_expr(init, op_sym, t, w)}"
+
+      return op
+
     int_b128 = (
         fn_op(f"arch_ops::_mm_loadu_si128_{t}")
         if bits == 128
@@ -518,6 +684,7 @@ def x86_common(bits):
         "zsel": zsel_op,
         "add": fn_op(f"{prefix}_add_epi{w}"),
         "sub": fn_op(f"{prefix}_sub_epi{w}"),
+        "radd": make_int_radd(t, w),
         "mul": mul_op,
         "band": fn_op(f"{prefix}_and_{si}"),
         "bor": fn_op(f"{prefix}_or_{si}"),
@@ -526,6 +693,8 @@ def x86_common(bits):
         "anot": fn_op(f"{prefix}_andnot_{si}"),
         "shl": shl_op,
         "shr": shr_op,
+        "ror": make_int_rbit(t, w, "or", "|"),
+        "rand": make_int_rbit(t, w, "and", "&"),
     }
     if bits == 256 and w == 32:
       d["shlv"] = fn_op("_mm256_sllv_epi32")
@@ -672,6 +841,7 @@ def x86_common(bits):
               ),
           ),
           "i16_mul_wide_take_high": ("call", fn_op("_mm_mulhi_epi16")),
+          "i16_madd_to_i32": ("call", fn_op("_mm_madd_epi16")),
           "u8_swizzle_128_or_zero": (
               "call",
               lambda a, idx: (
@@ -798,6 +968,7 @@ def x86_common(bits):
               ),
           ),
           "i16_mul_wide_take_high": ("call", fn_op("_mm256_mulhi_epi16")),
+          "i16_madd_to_i32": ("call", fn_op("_mm256_madd_epi16")),
           "u8_swizzle_128_or_zero": (
               "call",
               lambda a, idx: (
@@ -904,6 +1075,7 @@ def x86_common(bits):
               ),
           ),
           "i16_mul_wide_take_high": ("call", fn_op("_mm512_mulhi_epi16")),
+          "i16_madd_to_i32": ("call", fn_op("_mm512_madd_epi16")),
           "u8_swizzle_128_or_zero": (
               "call",
               lambda a, idx: (
@@ -925,15 +1097,144 @@ def x86_common(bits):
       },
   }
 
+  cm_name = {128: "sse42_call", 256: "avx_call", 512: "avx512_call"}[bits]
+  if bits == 128:
+    arms = "\n".join(
+        f"            {k} => {emit_call(cm_name, 'self', [('lo', '__m128i'), ('hi', '__m128i')], '__m128i', f'_mm_alignr_epi8::<{k}>(hi, lo)')},"
+        for k in range(1, 16)
+    )
+    combine_shr = f"match offset {{\n{arms}\n            _ => unreachable!(),\n        }}"
+  elif bits == 256:
+    arms = "\n".join(
+        f"            {k} => {emit_call(cm_name, 'self', [('x', '__m256i'), ('y', '__m256i')], '__m256i', f'_mm256_alignr_epi8::<{k}>(x, y)')},"
+        for k in range(1, 16)
+    )
+    combine_shr = (
+        f"let mid = {emit_call(cm_name, 'self', [('lo', '__m256i'), ('hi', '__m256i')], '__m256i', '_mm256_permute2x128_si256::<0x21>(lo, hi)')};\n"
+        "        if offset == 16 {\n"
+        "            return mid;\n"
+        "        }\n"
+        "        let (x, y, rem) = if offset < 16 { (mid, lo, offset) } else { (hi, mid, offset - 16) };\n"
+        f"        match rem {{\n{arms}\n            _ => unreachable!(),\n        }}"
+    )
+  else:
+    arms_dw = "\n".join(
+        f"                {k} => {emit_call(cm_name, 'self', [('lo', '__m512i'), ('hi', '__m512i')], '__m512i', f'_mm512_alignr_epi32::<{k}>(hi, lo)')},"
+        for k in range(1, 16)
+    )
+    arms_y = "\n".join([
+        "            0 => lo,",
+        *[
+            f"            {b} => {emit_call(cm_name, 'self', [('lo', '__m512i'), ('hi', '__m512i')], '__m512i', f'_mm512_alignr_epi64::<{2 * b}>(hi, lo)')},"
+            for b in range(1, 4)
+        ],
+    ])
+    arms_x = "\n".join([
+        *[
+            f"            {b} => {emit_call(cm_name, 'self', [('lo', '__m512i'), ('hi', '__m512i')], '__m512i', f'_mm512_alignr_epi64::<{2 * (b + 1)}>(hi, lo)')},"
+            for b in range(0, 3)
+        ],
+        "            3 => hi,",
+    ])
+    arms_b = "\n".join(
+        f"            {k} => {emit_call(cm_name, 'self', [('x', '__m512i'), ('y', '__m512i')], '__m512i', f'_mm512_alignr_epi8::<{k}>(x, y)')},"
+        for k in range(1, 16)
+        if k % 4 != 0
+    )
+    combine_shr = (
+        "if offset.is_multiple_of(4) {\n"
+        f"            return match offset / 4 {{\n{arms_dw}\n                _ => unreachable!(),\n            }};\n"
+        "        }\n"
+        "        let block = offset / 16;\n"
+        "        let rem = offset % 16;\n"
+        f"        let y = match block {{\n{arms_y}\n            _ => unreachable!(),\n        }};\n"
+        f"        let x = match block {{\n{arms_x}\n            _ => unreachable!(),\n        }};\n"
+        f"        match rem {{\n{arms_b}\n            _ => unreachable!(),\n        }}"
+    )
+
+  mask_packs = {
+      128: (
+          {
+              "W16": lambda a, b: f"_mm_movemask_epi8(_mm_packs_epi16({a}, {b})) as u32 as u64",
+              "W32": lambda a, b: (
+                  f"let ab = _mm_packs_epi32(_mm_castps_si128({a}), _mm_castps_si128({b})); "
+                  "_mm_movemask_epi8(_mm_packs_epi16(ab, _mm_setzero_si128())) as u32 as u64"
+              ),
+              "W64": lambda a, b: (
+                  f"_mm_movemask_ps(_mm_shuffle_ps::<0x88>(_mm_castpd_ps({a}), _mm_castpd_ps({b}))) as u32 as u64"
+              ),
+          },
+          {
+              "W32": lambda a, b, c, e: (
+                  f"let ab = _mm_packs_epi32(_mm_castps_si128({a}), _mm_castps_si128({b})); "
+                  f"let cd = _mm_packs_epi32(_mm_castps_si128({c}), _mm_castps_si128({e})); "
+                  "_mm_movemask_epi8(_mm_packs_epi16(ab, cd)) as u32 as u64"
+              ),
+              "W64": lambda a, b, c, e: (
+                  f"let ab = _mm_movemask_ps(_mm_shuffle_ps::<0x88>(_mm_castpd_ps({a}), _mm_castpd_ps({b}))) as u32 as u64; "
+                  f"let cd = _mm_movemask_ps(_mm_shuffle_ps::<0x88>(_mm_castpd_ps({c}), _mm_castpd_ps({e}))) as u32 as u64; "
+                  "ab | (cd << 4)"
+              ),
+          },
+      ),
+      256: (
+          {
+              "W16": lambda a, b: (
+                  "_mm256_movemask_epi8(_mm256_permute4x64_epi64::<0xD8>("
+                  f"_mm256_packs_epi16({a}, {b}))) as u32 as u64"
+              ),
+              "W32": lambda a, b: (
+                  f"(_mm256_movemask_ps({a}) as u32 as u64) | ((_mm256_movemask_ps({b}) as u32 as u64) << 8)"
+              ),
+              "W64": lambda a, b: (
+                  f"(_mm256_movemask_pd({a}) as u32 as u64) | ((_mm256_movemask_pd({b}) as u32 as u64) << 4)"
+              ),
+          },
+          {
+              "W32": lambda a, b, c, e: (
+                  f"let ab = _mm256_packs_epi32(_mm256_castps_si256({a}), _mm256_castps_si256({b})); "
+                  f"let cd = _mm256_packs_epi32(_mm256_castps_si256({c}), _mm256_castps_si256({e})); "
+                  "let abcd = _mm256_packs_epi16(ab, cd); "
+                  "_mm256_movemask_epi8(_mm256_permutevar8x32_epi32("
+                  "abcd, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))) as u32 as u64"
+              ),
+              "W64": lambda a, b, c, e: (
+                  f"(_mm256_movemask_pd({a}) as u32 as u64) "
+                  f"| ((_mm256_movemask_pd({b}) as u32 as u64) << 4) "
+                  f"| ((_mm256_movemask_pd({c}) as u32 as u64) << 8) "
+                  f"| ((_mm256_movemask_pd({e}) as u32 as u64) << 12)"
+              ),
+          },
+      ),
+      512: (
+          {
+              "W16": lambda a, b: f"({a} as u64) | (({b} as u64) << 32)",
+              "W32": lambda a, b: f"({a} as u64) | (({b} as u64) << 16)",
+              "W64": lambda a, b: f"({a} as u64) | (({b} as u64) << 8)",
+          },
+          {
+              "W32": lambda a, b, c, e: (
+                  f"({a} as u64) | (({b} as u64) << 16) | (({c} as u64) << 32) | (({e} as u64) << 48)"
+              ),
+              "W64": lambda a, b, c, e: (
+                  f"({a} as u64) | (({b} as u64) << 8) | (({c} as u64) << 16) | (({e} as u64) << 24)"
+              ),
+          },
+      ),
+  }[bits]
+
   spec = {
       "name": {128: "Sse42Descriptor", 256: "AvxDescriptor", 512: "Avx512Descriptor"}[bits],
-      "call_macro": {128: "sse42_call", 256: "avx_call", 512: "avx512_call"}[bits],
+      "call_macro": cm_name,
       "shift_macro": {128: "sse42_shift", 256: "avx_shift", 512: "avx512_shift"}[bits],
       "arch": "x86_64",
       "raw_bytes": ir,
       "tbl_type": ir if bits == 128 else f32r,
       "masks": masks,
+      "mask_pack2": mask_packs[0],
+      "mask_pack4": mask_packs[1],
       "types": types,
+      "combine_shr": combine_shr,
       "il128": {
           128: None,
           256: "(_mm256_permute2x128_si256::<0x20>(a, b), _mm256_permute2x128_si256::<0x31>(a, b))",
@@ -979,6 +1280,31 @@ def x86_common(bits):
 
 def neon_spec():
   """Returns the backend spec dictionary for AArch64 NEON."""
+
+  def neon_scans(to_u16, shift, lanes):
+    def wrap(a, body):
+      return (
+          "let m = vget_lane_u64::<0>(vreinterpret_u64_u8("
+          f"vshrn_n_u16::<4>({to_u16(a)}))); {body}"
+      )
+
+    return {
+        "first_true": lambda a, w=wrap, sh=shift: w(
+            a, f"(m.trailing_zeros() as usize) >> {sh}"
+        ),
+        "first_false": lambda a, w=wrap, sh=shift: w(
+            a, f"((!m).trailing_zeros() as usize) >> {sh}"
+        ),
+        "last_true": lambda a, w=wrap, sh=shift, l=lanes: w(
+            a,
+            f"if m == 0 {{ {l} }} else {{ ((63 - m.leading_zeros()) as usize) >> {sh} }}",
+        ),
+        "last_false": lambda a, w=wrap, sh=shift, l=lanes: w(
+            a,
+            f"let inv = !m; if inv == 0 {{ {l} }} else {{ ((63 - inv.leading_zeros()) as usize) >> {sh} }}",
+        ),
+    }
+
   masks = {
       "W8": {
           "raw": "uint8x16_t",
@@ -989,6 +1315,12 @@ def neon_spec():
           "andnot": lambda a, b: f"vbicq_u8({b}, {a})",
           "all": lambda a: f"vminvq_u8({a}) == u8::MAX",
           "any": lambda a: f"vmaxvq_u8({a}) != 0",
+          "bitmask": lambda a: (
+              f"let b = vandq_u8({a}, arch_ops::vld1q_u8("
+              "&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])); "
+              "vaddvq_u16(vaddw_u8(vshll_high_n_u8::<8>(b), vget_low_u8(b))) as u64"
+          ),
+          **neon_scans(lambda a: f"vreinterpretq_u16_u8({a})", 2, 16),
       },
       "W16": {
           "raw": "uint16x8_t",
@@ -999,6 +1331,10 @@ def neon_spec():
           "andnot": lambda a, b: f"vbicq_u16({b}, {a})",
           "all": lambda a: f"vminvq_u16({a}) == u16::MAX",
           "any": lambda a: f"vmaxvq_u16({a}) != 0",
+          "bitmask": lambda a: (
+              f"vaddvq_u16(vandq_u16({a}, arch_ops::vld1q_u16(&[1, 2, 4, 8, 16, 32, 64, 128]))) as u64"
+          ),
+          **neon_scans(lambda a: a, 3, 8),
       },
       "W32": {
           "raw": "uint32x4_t",
@@ -1009,6 +1345,10 @@ def neon_spec():
           "andnot": lambda a, b: f"vbicq_u32({b}, {a})",
           "all": lambda a: f"vminvq_u32({a}) == u32::MAX",
           "any": lambda a: f"vmaxvq_u32({a}) != 0",
+          "bitmask": lambda a: (
+              f"vaddvq_u32(vandq_u32({a}, arch_ops::vld1q_u32(&[1, 2, 4, 8]))) as u64"
+          ),
+          **neon_scans(lambda a: f"vreinterpretq_u16_u32({a})", 4, 4),
       },
       "W64": {
           "raw": "uint64x2_t",
@@ -1021,6 +1361,8 @@ def neon_spec():
           "andnot": lambda a, b: f"vbicq_u64({b}, {a})",
           "all": lambda a: f"vminvq_u32(vreinterpretq_u32_u64({a})) == u32::MAX",
           "any": lambda a: f"vmaxvq_u32(vreinterpretq_u32_u64({a})) != 0",
+          "bitmask": lambda a: f"vaddvq_u64(vandq_u64({a}, arch_ops::vld1q_u64(&[1, 2])))",
+          **neon_scans(lambda a: f"vreinterpretq_u16_u64({a})", 5, 2),
       },
   }
 
@@ -1083,6 +1425,7 @@ def neon_spec():
         ),
         "add": fn_op(f"vaddq_{ns}"),
         "sub": fn_op(f"vsubq_{ns}"),
+        "radd": fn_op(f"vaddvq_{ns}"),
         "mul": fn_op(f"vmulq_{ns}"),
         "neg": fn_op(f"vnegq_{ns}"),
         "abs": fn_op(f"vabsq_{ns}"),
@@ -1161,6 +1504,19 @@ def neon_spec():
     def sreg(c_expr, signed=signed, w=w):
       return c_expr if signed else f"vreinterpretq_s{w}_u{w}({c_expr})"
 
+    def make_neon_rbit(t, w, ns, vop, op_sym):
+      if t == "u64":
+        return lambda a, vop=vop: f"vget_lane_u64::<0>({vop}_u64(vget_low_u64({a}), vget_high_u64({a})))"
+      return lambda a, t=t, w=w, ns=ns, vop=vop, op_sym=op_sym: (
+          f"let u = vreinterpretq_u64_{ns}({a}); "
+          + fold_u64_expr(
+              f"vget_lane_u64::<0>({vop}_u64(vget_low_u64(u), vget_high_u64(u)))",
+              op_sym,
+              t,
+              w,
+          )
+      )
+
     d = {
         "raw": vty,
         "lanes": lanes,
@@ -1189,18 +1545,25 @@ def neon_spec():
         "zsel": zsel,
         "add": fn_op(f"vaddq_{ns}"),
         "sub": fn_op(f"vsubq_{ns}"),
+        "radd": fn_op(f"vaddvq_{ns}"),
         "mul": mul_op,
         "band": fn_op(f"vandq_{ns}"),
         "bor": fn_op(f"vorrq_{ns}"),
         "bxor": fn_op(f"veorq_{ns}"),
         "bnot": bnot,
         "anot": lambda not_a, b, ns=ns: f"vbicq_{ns}({b}, {not_a})",
-        "shl": f"vshlq_{ns}(a, vdupq_n_s{w}((AMOUNT as i32) as i{w}))",
-        "shr": f"vshlq_{ns}(a, vdupq_n_s{w}((-(AMOUNT as i32)) as i{w}))",
+        "shl": f"vshlq_{ns}(a, vdupq_n_s{w}(AMOUNT as i{w}))",
+        "shr": (
+            f"vshlq_{ns}(a, vdupq_n_s32(-(AMOUNT as i32)))"
+            if w == 32
+            else f"vshlq_{ns}(a, vdupq_n_s{w}((-(AMOUNT as i32)) as i{w}))"
+        ),
         "shlv": lambda a, c, ns=ns, sr=sreg: f"vshlq_{ns}({a}, {sr(c)})",
         "shrv": lambda a, c, ns=ns, w=w, sr=sreg: (
             f"vshlq_{ns}({a}, vnegq_s{w}({sr(c)}))"
         ),
+        "ror": make_neon_rbit(t, w, ns, "vorr", "|"),
+        "rand": make_neon_rbit(t, w, ns, "vand", "&"),
     }
     if signed:
       d["neg"] = fn_op(f"vnegq_{ns}")
@@ -1227,6 +1590,10 @@ def neon_spec():
     d["cnt"] = make_neon_cnt()
     types[t] = d
 
+  neon_arms = "\n".join(
+      f"            {k} => {emit_call('neon_call', 'self', [('lo', 'uint8x16_t'), ('hi', 'uint8x16_t')], 'uint8x16_t', f'vextq_u8::<{k}>(lo, hi)')},"
+      for k in range(1, 16)
+  )
   return {
       "name": "NeonDescriptor",
       "call_macro": "neon_call",
@@ -1235,7 +1602,40 @@ def neon_spec():
       "raw_bytes": "uint8x16_t",
       "tbl_type": "uint8x16_t",
       "masks": masks,
+      "mask_pack2": {
+          "W16": lambda a, b: (
+              f"let p = vuzp1q_u8(vreinterpretq_u8_u16({a}), vreinterpretq_u8_u16({b})); "
+              "let m = vandq_u8(p, arch_ops::vld1q_u8("
+              "&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])); "
+              "vaddvq_u16(vaddw_u8(vshll_high_n_u8::<8>(m), vget_low_u8(m))) as u64"
+          ),
+          "W32": lambda a, b: (
+              f"let p = vuzp1q_u16(vreinterpretq_u16_u32({a}), vreinterpretq_u16_u32({b})); "
+              "vaddvq_u16(vandq_u16(p, arch_ops::vld1q_u16(&[1, 2, 4, 8, 16, 32, 64, 128]))) as u64"
+          ),
+          "W64": lambda a, b: (
+              f"let p = vuzp1q_u32(vreinterpretq_u32_u64({a}), vreinterpretq_u32_u64({b})); "
+              "vaddvq_u32(vandq_u32(p, arch_ops::vld1q_u32(&[1, 2, 4, 8]))) as u64"
+          ),
+      },
+      "mask_pack4": {
+          "W32": lambda a, b, c, e: (
+              f"let ab = vuzp1q_u16(vreinterpretq_u16_u32({a}), vreinterpretq_u16_u32({b})); "
+              f"let cd = vuzp1q_u16(vreinterpretq_u16_u32({c}), vreinterpretq_u16_u32({e})); "
+              "let p = vuzp1q_u8(vreinterpretq_u8_u16(ab), vreinterpretq_u8_u16(cd)); "
+              "let m = vandq_u8(p, arch_ops::vld1q_u8("
+              "&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])); "
+              "vaddvq_u16(vaddw_u8(vshll_high_n_u8::<8>(m), vget_low_u8(m))) as u64"
+          ),
+          "W64": lambda a, b, c, e: (
+              f"let ab = vuzp1q_u32(vreinterpretq_u32_u64({a}), vreinterpretq_u32_u64({b})); "
+              f"let cd = vuzp1q_u32(vreinterpretq_u32_u64({c}), vreinterpretq_u32_u64({e})); "
+              "let p = vuzp1q_u16(vreinterpretq_u16_u32(ab), vreinterpretq_u16_u32(cd)); "
+              "vaddvq_u16(vandq_u16(p, arch_ops::vld1q_u16(&[1, 2, 4, 8, 16, 32, 64, 128]))) as u64"
+          ),
+      },
       "types": types,
+      "combine_shr": f"match offset {{\n{neon_arms}\n            _ => unreachable!(),\n        }}",
       "il128": None,
       "il256": None,
       "prep_tbl8": ("direct", "generic_ops::prepare_table_bf16_8_128(self, table).0"),
@@ -1330,6 +1730,13 @@ def neon_spec():
                   "vuzp2q_s16(l, h)"
               ),
           ),
+          "i16_madd_to_i32": (
+              "call",
+              lambda a, b: (
+                  f"vpaddq_s32(vmull_s16(vget_low_s16({a}), vget_low_s16({b})), "
+                  f"vmull_high_s16({a}, {b}))"
+              ),
+          ),
           "u8_swizzle_128_or_zero": ("call", fn_op("vqtbl1q_u8")),
           "u8_swizzle_128_nibbles_lo": (
               "call",
@@ -1374,16 +1781,36 @@ def wasm_spec():
           "andnot": lambda a, b: f"v128_andnot({b}, {a})",
           "all": fn_op(all_fn),
           "any": fn_op("v128_any_true"),
+          "bitmask": lambda a, bm=bm_fn: f"{bm}({a}) as u64",
+          "first_true": lambda a, bm=bm_fn, l=lanes: (
+              f"(({bm}({a}) as u32) | (1u32 << {l})).trailing_zeros() as usize"
+          ),
+          "first_false": lambda a, bm=bm_fn: f"(!({bm}({a}) as u32)).trailing_zeros() as usize",
+          "last_true": lambda a, bm=bm_fn, l=lanes: (
+              f"let m = {bm}({a}) as u32; "
+              f"if m == 0 {{ {l} }} else {{ (31 - m.leading_zeros()) as usize }}"
+          ),
+          "last_false": lambda a, bm=bm_fn, l=lanes: (
+              f"let inv = (!({bm}({a}) as u32)) & ((1u32 << {l}) - 1); "
+              f"if inv == 0 {{ {l} }} else {{ (31 - inv.leading_zeros()) as usize }}"
+          ),
       }
-      for wn, all_fn in [
-          ("W8", "i8x16_all_true"),
-          ("W16", "i16x8_all_true"),
-          ("W32", "i32x4_all_true"),
-          ("W64", "i64x2_all_true"),
+      for wn, all_fn, bm_fn, lanes in [
+          ("W8", "i8x16_all_true", "u8x16_bitmask", 16),
+          ("W16", "i16x8_all_true", "u16x8_bitmask", 8),
+          ("W32", "i32x4_all_true", "u32x4_bitmask", 4),
+          ("W64", "i64x2_all_true", "u64x2_bitmask", 2),
       ]
   }
 
   def wasm_float(w, wp, mw, cmask):
+    if w == 32:
+      radd = lambda a: (
+          f"let s = f32x4_add({a}, i64x2_shuffle::<1, 0>({a}, {a})); "
+          "f32x4_extract_lane::<0>(f32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s)))"
+      )
+    else:
+      radd = lambda a: f"f64x2_extract_lane::<0>(f64x2_add({a}, i64x2_shuffle::<1, 0>({a}, {a})))"
     return {
         "raw": "v128",
         "lanes": 128 // w,
@@ -1410,6 +1837,7 @@ def wasm_spec():
         "zsel": lambda m, f: f"v128_andnot({f}, {m})",
         "add": fn_op(f"{wp}_add"),
         "sub": fn_op(f"{wp}_sub"),
+        "radd": radd,
         "mul": fn_op(f"{wp}_mul"),
         "neg": fn_op(f"{wp}_neg"),
         "abs": fn_op(f"{wp}_abs"),
@@ -1473,6 +1901,34 @@ def wasm_spec():
     else:
       mul_op = fn_op(f"{ap}_mul")
 
+    if w == 8:
+      radd = lambda a, t=t: (
+          f"let p = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16({a})); "
+          "let s = i32x4_add(p, i64x2_shuffle::<1, 0>(p, p)); "
+          f"u32x4_extract_lane::<0>(i32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s))) as {t}"
+      )
+    elif w == 16:
+      radd = lambda a, t=t: (
+          f"let p = u32x4_extadd_pairwise_u16x8({a}); "
+          "let s = i32x4_add(p, i64x2_shuffle::<1, 0>(p, p)); "
+          f"u32x4_extract_lane::<0>(i32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s))) as {t}"
+      )
+    elif w == 32:
+      radd = lambda a, wp=wp: (
+          f"let s = i32x4_add({a}, i64x2_shuffle::<1, 0>({a}, {a})); "
+          f"{wp}_extract_lane::<0>(i32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s)))"
+      )
+    else:
+      radd = lambda a, wp=wp: f"{wp}_extract_lane::<0>(i64x2_add({a}, i64x2_shuffle::<1, 0>({a}, {a})))"
+
+    def make_wasm_rbit(t, w, op_sym):
+      return lambda a, t=t, w=w, op_sym=op_sym: fold_u64_expr(
+          f"u64x2_extract_lane::<0>({a}) {op_sym} u64x2_extract_lane::<1>({a})",
+          op_sym,
+          t,
+          w,
+      )
+
     d = {
         "raw": "v128",
         "lanes": lanes,
@@ -1499,6 +1955,7 @@ def wasm_spec():
         "zsel": lambda m, f_v: f"v128_andnot({f_v}, {m})",
         "add": fn_op(f"{ap}_add"),
         "sub": fn_op(f"{ap}_sub"),
+        "radd": radd,
         "mul": mul_op,
         "band": fn_op("v128_and"),
         "bor": fn_op("v128_or"),
@@ -1507,6 +1964,8 @@ def wasm_spec():
         "anot": lambda not_a, b: f"v128_andnot({b}, {not_a})",
         "shl": f"{ap}_shl(a, AMOUNT)",
         "shr": f"{wp}_shr(a, AMOUNT)",
+        "ror": make_wasm_rbit(t, w, "|"),
+        "rand": make_wasm_rbit(t, w, "&"),
     }
     if signed:
       d["neg"] = fn_op(f"{ap}_neg")
@@ -1530,6 +1989,10 @@ def wasm_spec():
       )
     types[t] = d
 
+  wasm_arms = "\n".join(
+      f"            {k} => {emit_call('simd128_call', 'self', [('lo', 'v128'), ('hi', 'v128')], 'v128', 'i8x16_shuffle::<' + ', '.join(str(k + j) for j in range(16)) + '>(lo, hi)')},"
+      for k in range(1, 16)
+  )
   return {
       "name": "Simd128Descriptor",
       "call_macro": "simd128_call",
@@ -1538,7 +2001,26 @@ def wasm_spec():
       "raw_bytes": "v128",
       "tbl_type": "v128",
       "masks": masks,
+      "mask_pack2": {
+          "W16": lambda a, b: f"u8x16_bitmask(i8x16_narrow_i16x8({a}, {b})) as u64",
+          "W32": lambda a, b: f"u16x8_bitmask(i16x8_narrow_i32x4({a}, {b})) as u64",
+          "W64": lambda a, b: (
+              f"u32x4_bitmask(i32x4_shuffle::<0, 2, 4, 6>({a}, {b})) as u64"
+          ),
+      },
+      "mask_pack4": {
+          "W32": lambda a, b, c, e: (
+              f"u8x16_bitmask(i8x16_narrow_i16x8(i16x8_narrow_i32x4({a}, {b}), "
+              f"i16x8_narrow_i32x4({c}, {e}))) as u64"
+          ),
+          "W64": lambda a, b, c, e: (
+              f"let ab = i32x4_shuffle::<0, 2, 4, 6>({a}, {b}); "
+              f"let cd = i32x4_shuffle::<0, 2, 4, 6>({c}, {e}); "
+              "u16x8_bitmask(i16x8_narrow_i32x4(ab, cd)) as u64"
+          ),
+      },
       "types": types,
+      "combine_shr": f"match offset {{\n{wasm_arms}\n            _ => unreachable!(),\n        }}",
       "il128": None,
       "il256": None,
       "prep_tbl8": ("direct", "generic_ops::prepare_table_bf16_8_128(self, table).0"),
@@ -1635,6 +2117,7 @@ def wasm_spec():
                   "i8x16_shuffle::<2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31>(l, h)"
               ),
           ),
+          "i16_madd_to_i32": ("call", fn_op("i32x4_dot_i16x8")),
           "u8_swizzle_128_or_zero": ("call", fn_op("i8x16_swizzle")),
           "u8_swizzle_128_nibbles_lo": (
               "call",
@@ -1685,8 +2168,8 @@ def render_isa(spec):
       "use crate::sealed::{",
       "    ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,",
       "    F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,",
-      "    IntBitBackend, LaneBackend, MaskBackend, MulBackend, SatBackend, SignedBackend,",
-      "    U8ExtraBackend,",
+      "    IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,",
+      "    SatBackend, SignedBackend, U8ExtraBackend,",
       "};",
       "use crate::{W8, W16, W32, W64, generic_ops};",
       "",
@@ -1695,7 +2178,12 @@ def render_isa(spec):
   out_shared = shared_lines if is_split else lines
 
   # BytesBackend & DescriptorSealed
-  bytes_methods = []
+  bytes_methods = [
+      "    #[inline(always)]\n"
+      f"    fn combine_shift_right_bytes(self, lo: {rb}, hi: {rb}, offset: usize) -> {rb} {{\n"
+      f"        {spec['combine_shr']}\n"
+      "    }"
+  ]
   if spec["il128"]:
     bytes_methods.append(
         "    #[inline(always)]\n"
@@ -1784,6 +2272,52 @@ def render_isa(spec):
     #[inline(always)]
     fn mask_any(self, a: {mr}) -> bool {{
         {emit_call(cm, 'self', [('a', mr)], 'bool', m['any']('a'))}
+    }}
+    #[inline(always)]
+    fn mask_to_bitmask(self, a: {mr}) -> u64 {{
+        {emit_call(cm, 'self', [('a', mr)], 'u64', m['bitmask']('a'))}
+    }}
+    #[inline(always)]
+    fn mask_first_true(self, a: {mr}) -> usize {{
+        {emit_call(cm, 'self', [('a', mr)], 'usize', m['first_true']('a'))}
+    }}
+    #[inline(always)]
+    fn mask_first_false(self, a: {mr}) -> usize {{
+        {emit_call(cm, 'self', [('a', mr)], 'usize', m['first_false']('a'))}
+    }}
+    #[inline(always)]
+    fn mask_last_true(self, a: {mr}) -> usize {{
+        {emit_call(cm, 'self', [('a', mr)], 'usize', m['last_true']('a'))}
+    }}
+    #[inline(always)]
+    fn mask_last_false(self, a: {mr}) -> usize {{
+        {emit_call(cm, 'self', [('a', mr)], 'usize', m['last_false']('a'))}
+    }}
+}}
+"""
+    )
+
+  for wn in ("W16", "W32", "W64"):
+    mr = spec["masks"][wn]["raw"]
+    mp2 = spec["mask_pack2"][wn]
+    out_shared.append(
+        f"""impl MaskPack2Backend<{wn}> for {d} {{
+    #[inline(always)]
+    fn mask_to_bitmask_2(self, a: {mr}, b: {mr}) -> u64 {{
+        {emit_call(cm, 'self', [('a', mr), ('b', mr)], 'u64', mp2('a', 'b'))}
+    }}
+}}
+"""
+    )
+
+  for wn in ("W32", "W64"):
+    mr = spec["masks"][wn]["raw"]
+    mp4 = spec["mask_pack4"][wn]
+    out_shared.append(
+        f"""impl MaskPack4Backend<{wn}> for {d} {{
+    #[inline(always)]
+    fn mask_to_bitmask_4(self, a: {mr}, b: {mr}, c: {mr}, e: {mr}) -> u64 {{
+        {emit_call(cm, 'self', [('a', mr), ('b', mr), ('c', mr), ('e', mr)], 'u64', mp4('a', 'b', 'c', 'e'))}
     }}
 }}
 """
@@ -1973,6 +2507,10 @@ impl ArithBackend<{t}> for {d} {{
     fn sub(self, a: {r}, b: {r}) -> {r} {{
         {emit_call(cm, 'self', [('a', r), ('b', r)], r, v['sub']('a', 'b'))}
     }}
+    #[inline(always)]
+    fn reduce_add(self, a: {r}) -> {t} {{
+        {emit_call(cm, 'self', [('a', r)], t, v['radd']('a'))}
+    }}
 }}
 
 impl MulBackend<{t}> for {d} {{
@@ -2101,6 +2639,14 @@ impl MulBackend<{t}> for {d} {{
     fn shr<const AMOUNT: u32>(self, a: {r}) -> {r} {{
         {sm}!(self, AMOUNT, |a: {r}| -> {r} {{ {v['shr']} }})
     }}{shv}{cnt}
+    #[inline(always)]
+    fn reduce_or(self, a: {r}) -> {t} {{
+        {emit_call(cm, 'self', [('a', r)], t, v['ror']('a'))}
+    }}
+    #[inline(always)]
+    fn reduce_and(self, a: {r}) -> {t} {{
+        {emit_call(cm, 'self', [('a', r)], t, v['rand']('a'))}
+    }}
 }}
 """
       )
@@ -2206,6 +2752,10 @@ impl I16ExtraBackend for {d} {{
     #[inline(always)]
     fn i16_mul_wide_take_high(self, a: {i16r}, b: {i16r}) -> {i16r} {{
         {emit_extra_body(cm, [('a', i16r), ('b', i16r)], i16r, ex['i16_mul_wide_take_high'])}
+    }}
+    #[inline(always)]
+    fn i16_madd_to_i32(self, a: {i16r}, b: {i16r}) -> {i32r} {{
+        {emit_extra_body(cm, [('a', i16r), ('b', i16r)], i32r, ex['i16_madd_to_i32'])}
     }}
 }}
 """

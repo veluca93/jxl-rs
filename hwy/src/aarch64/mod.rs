@@ -107,6 +107,18 @@ impl SimdDescriptor for NeonDescriptor {
     }
 
     #[inline(always)]
+    fn prefetch_t0<T: ?Sized>(self, r: &T) {
+        // SAFETY: descriptor invariant guarantees `neon`.
+        unsafe { arch_ops::prefetch_t0(r) };
+    }
+
+    #[inline(always)]
+    fn prefetch_et0<T: ?Sized>(self, r: &T) {
+        // SAFETY: descriptor invariant guarantees `neon`.
+        unsafe { arch_ops::prefetch_et0(r) };
+    }
+
+    #[inline(always)]
     fn try_neon<F: TypeFamily<Self> + TypeFamily<NeonDescriptor>, P, IndRet>(
         self,
         p: P,

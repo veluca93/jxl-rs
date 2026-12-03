@@ -27,6 +27,25 @@ pub trait MaskWidth: Sized + Copy + Debug + Send + Sync + 'static {
     ) -> Self::Raw<D>;
     fn mask_all<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> bool;
     fn mask_any<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> bool;
+    fn mask_to_bitmask<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> u64;
+    fn mask_first_true<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
+    fn mask_first_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
+    fn mask_last_true<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
+    fn mask_last_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
+}
+
+pub trait MaskPack2Width: MaskWidth {
+    fn mask_to_bitmask_2<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> u64;
+}
+
+pub trait MaskPack4Width: MaskPack2Width {
+    fn mask_to_bitmask_4<D: crate::SimdDescriptor>(
+        d: D,
+        a: Self::Raw<D>,
+        b: Self::Raw<D>,
+        c: Self::Raw<D>,
+        e: Self::Raw<D>,
+    ) -> u64;
 }
 
 pub trait Element: Copy + Default + Debug + Send + Sync + 'static {
@@ -143,6 +162,7 @@ pub trait ComparableElement: Element {
 pub trait ArithElement: Element {
     fn add<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> Self::Raw<D>;
     fn sub<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> Self::Raw<D>;
+    fn reduce_add<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self;
 }
 
 pub trait MulElement: ArithElement {
@@ -207,6 +227,8 @@ pub trait IntElement: ComparableElement + ArithElement + MulElement {
         a: Self::Raw<D>,
         counts: Self::Raw<D>,
     ) -> Self::Raw<D>;
+    fn reduce_or<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self;
+    fn reduce_and<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self;
     fn count_ones<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self::Raw<D>;
 }
 
@@ -233,10 +255,35 @@ pub trait MaskBackend<W: MaskWidth>: Copy {
     fn mask_andnot(self, a: Self::MaskRaw, b: Self::MaskRaw) -> Self::MaskRaw;
     fn mask_all(self, a: Self::MaskRaw) -> bool;
     fn mask_any(self, a: Self::MaskRaw) -> bool;
+    fn mask_to_bitmask(self, a: Self::MaskRaw) -> u64;
+    fn mask_first_true(self, a: Self::MaskRaw) -> usize;
+    fn mask_first_false(self, a: Self::MaskRaw) -> usize;
+    fn mask_last_true(self, a: Self::MaskRaw) -> usize;
+    fn mask_last_false(self, a: Self::MaskRaw) -> usize;
+}
+
+pub trait MaskPack2Backend<W: MaskPack2Width>: MaskBackend<W> {
+    fn mask_to_bitmask_2(self, a: Self::MaskRaw, b: Self::MaskRaw) -> u64;
+}
+
+pub trait MaskPack4Backend<W: MaskPack4Width>: MaskPack2Backend<W> {
+    fn mask_to_bitmask_4(
+        self,
+        a: Self::MaskRaw,
+        b: Self::MaskRaw,
+        c: Self::MaskRaw,
+        e: Self::MaskRaw,
+    ) -> u64;
 }
 
 pub trait BytesBackend: Copy {
     type RawBytes: Copy + Debug + Send + Sync + 'static;
+    fn combine_shift_right_bytes(
+        self,
+        lo: Self::RawBytes,
+        hi: Self::RawBytes,
+        offset: usize,
+    ) -> Self::RawBytes;
     #[inline(always)]
     fn interleave_128_halves(
         self,
@@ -381,6 +428,7 @@ pub trait CompareBackend<T: ComparableElement>: LaneBackend<T> + MaskBackend<T::
 pub trait ArithBackend<T: ArithElement>: LaneBackend<T> {
     fn add(self, a: Self::Raw, b: Self::Raw) -> Self::Raw;
     fn sub(self, a: Self::Raw, b: Self::Raw) -> Self::Raw;
+    fn reduce_add(self, a: Self::Raw) -> T;
 }
 
 pub trait MulBackend<T: MulElement>: ArithBackend<T> {
@@ -435,6 +483,8 @@ pub trait IntBitBackend<T: IntElement>: CompareBackend<T> + MulBackend<T> {
     {
         generic_ops::shr_vec_default::<T, Self>(self, a, counts)
     }
+    fn reduce_or(self, a: Self::Raw) -> T;
+    fn reduce_and(self, a: Self::Raw) -> T;
     #[inline(always)]
     fn count_ones(self, a: <Self as LaneBackend<T>>::Raw) -> <Self as LaneBackend<T>>::Raw
     where
@@ -487,13 +537,18 @@ pub trait I64ExtraBackend: LaneBackend<i64> + LaneBackend<f64> {
     fn i64_as_f64(self, a: <Self as LaneBackend<i64>>::Raw) -> <Self as LaneBackend<f64>>::Raw;
 }
 
-pub trait I16ExtraBackend: LaneBackend<i16> {
+pub trait I16ExtraBackend: LaneBackend<i16> + LaneBackend<i32> {
     fn i16_store_u8(self, a: <Self as LaneBackend<i16>>::Raw, dest: &mut [u8]);
     fn i16_mul_wide_take_high(
         self,
         a: <Self as LaneBackend<i16>>::Raw,
         b: <Self as LaneBackend<i16>>::Raw,
     ) -> <Self as LaneBackend<i16>>::Raw;
+    fn i16_madd_to_i32(
+        self,
+        a: <Self as LaneBackend<i16>>::Raw,
+        b: <Self as LaneBackend<i16>>::Raw,
+    ) -> <Self as LaneBackend<i32>>::Raw;
 }
 
 pub trait U8ExtraBackend: LaneBackend<u8> {
@@ -520,6 +575,11 @@ pub trait DescriptorSealed:
     + MaskBackend<W16>
     + MaskBackend<W32>
     + MaskBackend<W64>
+    + MaskPack2Backend<W16>
+    + MaskPack2Backend<W32>
+    + MaskPack2Backend<W64>
+    + MaskPack4Backend<W32>
+    + MaskPack4Backend<W64>
     + LaneBackend<f32>
     + LaneBackend<f64>
     + LaneBackend<i8>
@@ -614,10 +674,33 @@ macro_rules! impl_mask_width {
             #[inline(always)] fn mask_andnot<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> Self::Raw<D> { <D as MaskBackend<$w>>::mask_andnot(d, a, b) }
             #[inline(always)] fn mask_all<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> bool { <D as MaskBackend<$w>>::mask_all(d, a) }
             #[inline(always)] fn mask_any<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> bool { <D as MaskBackend<$w>>::mask_any(d, a) }
+            #[inline(always)] fn mask_to_bitmask<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> u64 { <D as MaskBackend<$w>>::mask_to_bitmask(d, a) }
+            #[inline(always)] fn mask_first_true<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_first_true(d, a) }
+            #[inline(always)] fn mask_first_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_first_false(d, a) }
+            #[inline(always)] fn mask_last_true<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_last_true(d, a) }
+            #[inline(always)] fn mask_last_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_last_false(d, a) }
         })*
     };
 }
 impl_mask_width!(W8, W16, W32, W64);
+
+macro_rules! impl_mask_pack2 {
+    ($($w:ty),*) => {
+        $(impl MaskPack2Width for $w {
+            #[inline(always)] fn mask_to_bitmask_2<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> u64 { <D as MaskPack2Backend<$w>>::mask_to_bitmask_2(d, a, b) }
+        })*
+    };
+}
+impl_mask_pack2!(W16, W32, W64);
+
+macro_rules! impl_mask_pack4 {
+    ($($w:ty),*) => {
+        $(impl MaskPack4Width for $w {
+            #[inline(always)] fn mask_to_bitmask_4<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>, c: Self::Raw<D>, e: Self::Raw<D>) -> u64 { <D as MaskPack4Backend<$w>>::mask_to_bitmask_4(d, a, b, c, e) }
+        })*
+    };
+}
+impl_mask_pack4!(W32, W64);
 
 macro_rules! impl_elements {
     ($(($t:ty, $z:expr, $n128:literal)),*) => {
@@ -698,6 +781,7 @@ macro_rules! impl_arith {
         $(impl ArithElement for $t {
             #[inline(always)] fn add<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> Self::Raw<D> { <D as ArithBackend<Self>>::add(d, a, b) }
             #[inline(always)] fn sub<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, b: Self::Raw<D>) -> Self::Raw<D> { <D as ArithBackend<Self>>::sub(d, a, b) }
+            #[inline(always)] fn reduce_add<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self { <D as ArithBackend<Self>>::reduce_add(d, a) }
         })*
     };
 }
@@ -756,6 +840,8 @@ macro_rules! impl_int {
             #[inline(always)] fn shr<D: crate::SimdDescriptor, const N: u32>(d: D, a: Self::Raw<D>) -> Self::Raw<D> { <D as IntBitBackend<Self>>::shr::<N>(d, a) }
             #[inline(always)] fn shl_vec<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, c: Self::Raw<D>) -> Self::Raw<D> { <D as IntBitBackend<Self>>::shl_vec(d, a, c) }
             #[inline(always)] fn shr_vec<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>, c: Self::Raw<D>) -> Self::Raw<D> { <D as IntBitBackend<Self>>::shr_vec(d, a, c) }
+            #[inline(always)] fn reduce_or<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self { <D as IntBitBackend<Self>>::reduce_or(d, a) }
+            #[inline(always)] fn reduce_and<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self { <D as IntBitBackend<Self>>::reduce_and(d, a) }
             #[inline(always)] fn count_ones<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> Self::Raw<D> { <D as IntBitBackend<Self>>::count_ones(d, a) }
         })*
     };

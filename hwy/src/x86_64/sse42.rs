@@ -14,12 +14,64 @@ use super::{Sse42Descriptor, arch_ops, sse42_call, sse42_shift};
 use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,
     F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,
-    IntBitBackend, LaneBackend, MaskBackend, MulBackend, SatBackend, SignedBackend, U8ExtraBackend,
+    IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,
+    SatBackend, SignedBackend, U8ExtraBackend,
 };
 use crate::{W8, W16, W32, W64, generic_ops};
 
 impl BytesBackend for Sse42Descriptor {
     type RawBytes = __m128i;
+    #[inline(always)]
+    fn combine_shift_right_bytes(self, lo: __m128i, hi: __m128i, offset: usize) -> __m128i {
+        match offset {
+            1 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<1>(hi, lo)
+            }),
+            2 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<2>(hi, lo)
+            }),
+            3 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<3>(hi, lo)
+            }),
+            4 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<4>(hi, lo)
+            }),
+            5 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<5>(hi, lo)
+            }),
+            6 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<6>(hi, lo)
+            }),
+            7 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<7>(hi, lo)
+            }),
+            8 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<8>(hi, lo)
+            }),
+            9 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<9>(hi, lo)
+            }),
+            10 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<10>(hi, lo)
+            }),
+            11 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<11>(hi, lo)
+            }),
+            12 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<12>(hi, lo)
+            }),
+            13 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<13>(hi, lo)
+            }),
+            14 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<14>(hi, lo)
+            }),
+            15 => sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+                _mm_alignr_epi8::<15>(hi, lo)
+            }),
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl DescriptorSealed for Sse42Descriptor {
@@ -84,6 +136,46 @@ impl MaskBackend<W8> for Sse42Descriptor {
     fn mask_any(self, a: __m128i) -> bool {
         sse42_call!(self, |a: __m128i| -> bool { _mm_movemask_epi8(a) != 0 })
     }
+    #[inline(always)]
+    fn mask_to_bitmask(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            _mm_movemask_epi8(a) as u32 as u64
+        })
+    }
+    #[inline(always)]
+    fn mask_first_true(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            (_mm_movemask_epi8(a) as u16).trailing_zeros() as usize
+        })
+    }
+    #[inline(always)]
+    fn mask_first_false(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            (!(_mm_movemask_epi8(a) as u16)).trailing_zeros() as usize
+        })
+    }
+    #[inline(always)]
+    fn mask_last_true(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            let m = _mm_movemask_epi8(a) as u16;
+            if m == 0 {
+                16
+            } else {
+                (15 - m.leading_zeros()) as usize
+            }
+        })
+    }
+    #[inline(always)]
+    fn mask_last_false(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            let inv = !(_mm_movemask_epi8(a) as u16);
+            if inv == 0 {
+                16
+            } else {
+                (15 - inv.leading_zeros()) as usize
+            }
+        })
+    }
 }
 
 impl MaskBackend<W16> for Sse42Descriptor {
@@ -129,6 +221,46 @@ impl MaskBackend<W16> for Sse42Descriptor {
     fn mask_any(self, a: __m128i) -> bool {
         sse42_call!(self, |a: __m128i| -> bool { _mm_movemask_epi8(a) != 0 })
     }
+    #[inline(always)]
+    fn mask_to_bitmask(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            _mm_movemask_epi8(_mm_packs_epi16(a, _mm_setzero_si128())) as u32 as u64
+        })
+    }
+    #[inline(always)]
+    fn mask_first_true(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            ((_mm_movemask_epi8(a) as u16).trailing_zeros() as usize) >> 1
+        })
+    }
+    #[inline(always)]
+    fn mask_first_false(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            ((!(_mm_movemask_epi8(a) as u16)).trailing_zeros() as usize) >> 1
+        })
+    }
+    #[inline(always)]
+    fn mask_last_true(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            let m = _mm_movemask_epi8(a) as u16;
+            if m == 0 {
+                8
+            } else {
+                ((15 - m.leading_zeros()) as usize) >> 1
+            }
+        })
+    }
+    #[inline(always)]
+    fn mask_last_false(self, a: __m128i) -> usize {
+        sse42_call!(self, |a: __m128i| -> usize {
+            let inv = !(_mm_movemask_epi8(a) as u16);
+            if inv == 0 {
+                8
+            } else {
+                ((15 - inv.leading_zeros()) as usize) >> 1
+            }
+        })
+    }
 }
 
 impl MaskBackend<W32> for Sse42Descriptor {
@@ -165,6 +297,46 @@ impl MaskBackend<W32> for Sse42Descriptor {
     #[inline(always)]
     fn mask_any(self, a: __m128) -> bool {
         sse42_call!(self, |a: __m128| -> bool { _mm_movemask_ps(a) != 0 })
+    }
+    #[inline(always)]
+    fn mask_to_bitmask(self, a: __m128) -> u64 {
+        sse42_call!(self, |a: __m128| -> u64 {
+            _mm_movemask_ps(a) as u32 as u64
+        })
+    }
+    #[inline(always)]
+    fn mask_first_true(self, a: __m128) -> usize {
+        sse42_call!(self, |a: __m128| -> usize {
+            ((_mm_movemask_ps(a) as u32) | (1u32 << 4)).trailing_zeros() as usize
+        })
+    }
+    #[inline(always)]
+    fn mask_first_false(self, a: __m128) -> usize {
+        sse42_call!(self, |a: __m128| -> usize {
+            (!(_mm_movemask_ps(a) as u32)).trailing_zeros() as usize
+        })
+    }
+    #[inline(always)]
+    fn mask_last_true(self, a: __m128) -> usize {
+        sse42_call!(self, |a: __m128| -> usize {
+            let m = _mm_movemask_ps(a) as u32;
+            if m == 0 {
+                4
+            } else {
+                (31 - m.leading_zeros()) as usize
+            }
+        })
+    }
+    #[inline(always)]
+    fn mask_last_false(self, a: __m128) -> usize {
+        sse42_call!(self, |a: __m128| -> usize {
+            let inv = (!(_mm_movemask_ps(a) as u32)) & ((1u32 << 4) - 1);
+            if inv == 0 {
+                4
+            } else {
+                (31 - inv.leading_zeros()) as usize
+            }
+        })
     }
 }
 
@@ -208,6 +380,103 @@ impl MaskBackend<W64> for Sse42Descriptor {
     #[inline(always)]
     fn mask_any(self, a: __m128d) -> bool {
         sse42_call!(self, |a: __m128d| -> bool { _mm_movemask_pd(a) != 0 })
+    }
+    #[inline(always)]
+    fn mask_to_bitmask(self, a: __m128d) -> u64 {
+        sse42_call!(self, |a: __m128d| -> u64 {
+            _mm_movemask_pd(a) as u32 as u64
+        })
+    }
+    #[inline(always)]
+    fn mask_first_true(self, a: __m128d) -> usize {
+        sse42_call!(self, |a: __m128d| -> usize {
+            ((_mm_movemask_pd(a) as u32) | (1u32 << 2)).trailing_zeros() as usize
+        })
+    }
+    #[inline(always)]
+    fn mask_first_false(self, a: __m128d) -> usize {
+        sse42_call!(self, |a: __m128d| -> usize {
+            (!(_mm_movemask_pd(a) as u32)).trailing_zeros() as usize
+        })
+    }
+    #[inline(always)]
+    fn mask_last_true(self, a: __m128d) -> usize {
+        sse42_call!(self, |a: __m128d| -> usize {
+            let m = _mm_movemask_pd(a) as u32;
+            if m == 0 {
+                2
+            } else {
+                (31 - m.leading_zeros()) as usize
+            }
+        })
+    }
+    #[inline(always)]
+    fn mask_last_false(self, a: __m128d) -> usize {
+        sse42_call!(self, |a: __m128d| -> usize {
+            let inv = (!(_mm_movemask_pd(a) as u32)) & ((1u32 << 2) - 1);
+            if inv == 0 {
+                2
+            } else {
+                (31 - inv.leading_zeros()) as usize
+            }
+        })
+    }
+}
+
+impl MaskPack2Backend<W16> for Sse42Descriptor {
+    #[inline(always)]
+    fn mask_to_bitmask_2(self, a: __m128i, b: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i, b: __m128i| -> u64 {
+            _mm_movemask_epi8(_mm_packs_epi16(a, b)) as u32 as u64
+        })
+    }
+}
+
+impl MaskPack2Backend<W32> for Sse42Descriptor {
+    #[inline(always)]
+    fn mask_to_bitmask_2(self, a: __m128, b: __m128) -> u64 {
+        sse42_call!(self, |a: __m128, b: __m128| -> u64 {
+            let ab = _mm_packs_epi32(_mm_castps_si128(a), _mm_castps_si128(b));
+            _mm_movemask_epi8(_mm_packs_epi16(ab, _mm_setzero_si128())) as u32 as u64
+        })
+    }
+}
+
+impl MaskPack2Backend<W64> for Sse42Descriptor {
+    #[inline(always)]
+    fn mask_to_bitmask_2(self, a: __m128d, b: __m128d) -> u64 {
+        sse42_call!(self, |a: __m128d, b: __m128d| -> u64 {
+            _mm_movemask_ps(_mm_shuffle_ps::<0x88>(_mm_castpd_ps(a), _mm_castpd_ps(b))) as u32
+                as u64
+        })
+    }
+}
+
+impl MaskPack4Backend<W32> for Sse42Descriptor {
+    #[inline(always)]
+    fn mask_to_bitmask_4(self, a: __m128, b: __m128, c: __m128, e: __m128) -> u64 {
+        sse42_call!(self, |a: __m128, b: __m128, c: __m128, e: __m128| -> u64 {
+            let ab = _mm_packs_epi32(_mm_castps_si128(a), _mm_castps_si128(b));
+            let cd = _mm_packs_epi32(_mm_castps_si128(c), _mm_castps_si128(e));
+            _mm_movemask_epi8(_mm_packs_epi16(ab, cd)) as u32 as u64
+        })
+    }
+}
+
+impl MaskPack4Backend<W64> for Sse42Descriptor {
+    #[inline(always)]
+    fn mask_to_bitmask_4(self, a: __m128d, b: __m128d, c: __m128d, e: __m128d) -> u64 {
+        sse42_call!(self, |a: __m128d,
+                           b: __m128d,
+                           c: __m128d,
+                           e: __m128d|
+         -> u64 {
+            let ab = _mm_movemask_ps(_mm_shuffle_ps::<0x88>(_mm_castpd_ps(a), _mm_castpd_ps(b)))
+                as u32 as u64;
+            let cd = _mm_movemask_ps(_mm_shuffle_ps::<0x88>(_mm_castpd_ps(c), _mm_castpd_ps(e)))
+                as u32 as u64;
+            ab | (cd << 4)
+        })
     }
 }
 
@@ -375,6 +644,14 @@ impl ArithBackend<f32> for Sse42Descriptor {
     #[inline(always)]
     fn sub(self, a: __m128, b: __m128) -> __m128 {
         sse42_call!(self, |a: __m128, b: __m128| -> __m128 { _mm_sub_ps(a, b) })
+    }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128) -> f32 {
+        sse42_call!(self, |a: __m128| -> f32 {
+            let v = a;
+            let s = _mm_add_ps(v, _mm_movehl_ps(v, v));
+            _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s)))
+        })
     }
 }
 
@@ -627,6 +904,12 @@ impl ArithBackend<f64> for Sse42Descriptor {
     fn sub(self, a: __m128d, b: __m128d) -> __m128d {
         sse42_call!(self, |a: __m128d, b: __m128d| -> __m128d {
             _mm_sub_pd(a, b)
+        })
+    }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128d) -> f64 {
+        sse42_call!(self, |a: __m128d| -> f64 {
+            _mm_cvtsd_f64(_mm_add_sd(a, _mm_unpackhi_pd(a, a)))
         })
     }
 }
@@ -886,6 +1169,13 @@ impl ArithBackend<i8> for Sse42Descriptor {
             _mm_sub_epi8(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> i8 {
+        sse42_call!(self, |a: __m128i| -> i8 {
+            let s = _mm_sad_epu8(a, _mm_setzero_si128());
+            (_mm_cvtsi128_si64(s).wrapping_add(_mm_extract_epi64::<1>(s))) as i8
+        })
+    }
 }
 
 impl MulBackend<i8> for Sse42Descriptor {
@@ -972,6 +1262,26 @@ impl IntBitBackend<i8> for Sse42Descriptor {
                 ),
                 _mm_set1_epi8((0x80u8.checked_shr(AMOUNT).unwrap_or(0)) as i8),
             )
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> i8 {
+        sse42_call!(self, |a: __m128i| -> i8 {
+            let q = (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64;
+            let q = q | (q >> 32);
+            let q = q | (q >> 16);
+            let q = q | (q >> 8);
+            q as i8
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> i8 {
+        sse42_call!(self, |a: __m128i| -> i8 {
+            let q = (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64;
+            let q = q & (q >> 32);
+            let q = q & (q >> 16);
+            let q = q & (q >> 8);
+            q as i8
         })
     }
 }
@@ -1165,6 +1475,13 @@ impl ArithBackend<u8> for Sse42Descriptor {
             _mm_sub_epi8(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> u8 {
+        sse42_call!(self, |a: __m128i| -> u8 {
+            let s = _mm_sad_epu8(a, _mm_setzero_si128());
+            (_mm_cvtsi128_si64(s).wrapping_add(_mm_extract_epi64::<1>(s))) as u8
+        })
+    }
 }
 
 impl MulBackend<u8> for Sse42Descriptor {
@@ -1228,6 +1545,26 @@ impl IntBitBackend<u8> for Sse42Descriptor {
                 _mm_srl_epi16(a, _mm_cvtsi64_si128(AMOUNT as i64)),
                 _mm_set1_epi8((0xFFu8.checked_shr(AMOUNT).unwrap_or(0)) as i8),
             )
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> u8 {
+        sse42_call!(self, |a: __m128i| -> u8 {
+            let q = (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64;
+            let q = q | (q >> 32);
+            let q = q | (q >> 16);
+            let q = q | (q >> 8);
+            q as u8
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> u8 {
+        sse42_call!(self, |a: __m128i| -> u8 {
+            let q = (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64;
+            let q = q & (q >> 32);
+            let q = q & (q >> 16);
+            let q = q & (q >> 8);
+            q as u8
         })
     }
 }
@@ -1420,6 +1757,15 @@ impl ArithBackend<i16> for Sse42Descriptor {
             _mm_sub_epi16(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> i16 {
+        sse42_call!(self, |a: __m128i| -> i16 {
+            let s = _mm_add_epi16(a, _mm_shuffle_epi32::<0x4E>(a));
+            let s = _mm_add_epi16(s, _mm_shuffle_epi32::<0xB1>(s));
+            let x = _mm_cvtsi128_si32(s) as u32;
+            (x as u16).wrapping_add((x >> 16) as u16) as i16
+        })
+    }
 }
 
 impl MulBackend<i16> for Sse42Descriptor {
@@ -1491,6 +1837,24 @@ impl IntBitBackend<i16> for Sse42Descriptor {
     fn shr<const AMOUNT: u32>(self, a: __m128i) -> __m128i {
         sse42_shift!(self, AMOUNT, |a: __m128i| -> __m128i {
             _mm_sra_epi16(a, _mm_cvtsi64_si128(AMOUNT as i64))
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> i16 {
+        sse42_call!(self, |a: __m128i| -> i16 {
+            let q = (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64;
+            let q = q | (q >> 32);
+            let q = q | (q >> 16);
+            q as i16
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> i16 {
+        sse42_call!(self, |a: __m128i| -> i16 {
+            let q = (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64;
+            let q = q & (q >> 32);
+            let q = q & (q >> 16);
+            q as i16
         })
     }
 }
@@ -1684,6 +2048,15 @@ impl ArithBackend<u16> for Sse42Descriptor {
             _mm_sub_epi16(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> u16 {
+        sse42_call!(self, |a: __m128i| -> u16 {
+            let s = _mm_add_epi16(a, _mm_shuffle_epi32::<0x4E>(a));
+            let s = _mm_add_epi16(s, _mm_shuffle_epi32::<0xB1>(s));
+            let x = _mm_cvtsi128_si32(s) as u32;
+            (x as u16).wrapping_add((x >> 16) as u16)
+        })
+    }
 }
 
 impl MulBackend<u16> for Sse42Descriptor {
@@ -1736,6 +2109,24 @@ impl IntBitBackend<u16> for Sse42Descriptor {
     fn shr<const AMOUNT: u32>(self, a: __m128i) -> __m128i {
         sse42_shift!(self, AMOUNT, |a: __m128i| -> __m128i {
             _mm_srl_epi16(a, _mm_cvtsi64_si128(AMOUNT as i64))
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> u16 {
+        sse42_call!(self, |a: __m128i| -> u16 {
+            let q = (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64;
+            let q = q | (q >> 32);
+            let q = q | (q >> 16);
+            q as u16
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> u16 {
+        sse42_call!(self, |a: __m128i| -> u16 {
+            let q = (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64;
+            let q = q & (q >> 32);
+            let q = q & (q >> 16);
+            q as u16
         })
     }
 }
@@ -1928,6 +2319,14 @@ impl ArithBackend<i32> for Sse42Descriptor {
             _mm_sub_epi32(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> i32 {
+        sse42_call!(self, |a: __m128i| -> i32 {
+            let s = _mm_add_epi32(a, _mm_shuffle_epi32::<0x4E>(a));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0xB1>(s));
+            _mm_cvtsi128_si32(s)
+        })
+    }
 }
 
 impl MulBackend<i32> for Sse42Descriptor {
@@ -1999,6 +2398,22 @@ impl IntBitBackend<i32> for Sse42Descriptor {
     fn shr<const AMOUNT: u32>(self, a: __m128i) -> __m128i {
         sse42_shift!(self, AMOUNT, |a: __m128i| -> __m128i {
             _mm_sra_epi32(a, _mm_cvtsi64_si128(AMOUNT as i64))
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> i32 {
+        sse42_call!(self, |a: __m128i| -> i32 {
+            let q = (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64;
+            let q = q | (q >> 32);
+            q as i32
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> i32 {
+        sse42_call!(self, |a: __m128i| -> i32 {
+            let q = (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64;
+            let q = q & (q >> 32);
+            q as i32
         })
     }
 }
@@ -2177,6 +2592,14 @@ impl ArithBackend<u32> for Sse42Descriptor {
             _mm_sub_epi32(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> u32 {
+        sse42_call!(self, |a: __m128i| -> u32 {
+            let s = _mm_add_epi32(a, _mm_shuffle_epi32::<0x4E>(a));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0xB1>(s));
+            _mm_cvtsi128_si32(s) as u32
+        })
+    }
 }
 
 impl MulBackend<u32> for Sse42Descriptor {
@@ -2229,6 +2652,22 @@ impl IntBitBackend<u32> for Sse42Descriptor {
     fn shr<const AMOUNT: u32>(self, a: __m128i) -> __m128i {
         sse42_shift!(self, AMOUNT, |a: __m128i| -> __m128i {
             _mm_srl_epi32(a, _mm_cvtsi64_si128(AMOUNT as i64))
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> u32 {
+        sse42_call!(self, |a: __m128i| -> u32 {
+            let q = (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64;
+            let q = q | (q >> 32);
+            q as u32
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> u32 {
+        sse42_call!(self, |a: __m128i| -> u32 {
+            let q = (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64;
+            let q = q & (q >> 32);
+            q as u32
         })
     }
 }
@@ -2406,6 +2845,13 @@ impl ArithBackend<i64> for Sse42Descriptor {
             _mm_sub_epi64(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> i64 {
+        sse42_call!(self, |a: __m128i| -> i64 {
+            let s = _mm_add_epi64(a, _mm_unpackhi_epi64(a, a));
+            _mm_cvtsi128_si64(s)
+        })
+    }
 }
 
 impl MulBackend<i64> for Sse42Descriptor {
@@ -2489,6 +2935,18 @@ impl IntBitBackend<i64> for Sse42Descriptor {
                 _mm_srl_epi64(_mm_xor_si128(a, b), _mm_cvtsi64_si128(AMOUNT as i64)),
                 _mm_set1_epi64x((0x8000_0000_0000_0000u64.checked_shr(AMOUNT).unwrap_or(0)) as i64),
             )
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> i64 {
+        sse42_call!(self, |a: __m128i| -> i64 {
+            ((_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64) as i64
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> i64 {
+        sse42_call!(self, |a: __m128i| -> i64 {
+            ((_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64) as i64
         })
     }
 }
@@ -2681,6 +3139,13 @@ impl ArithBackend<u64> for Sse42Descriptor {
             _mm_sub_epi64(a, b)
         })
     }
+    #[inline(always)]
+    fn reduce_add(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            let s = _mm_add_epi64(a, _mm_unpackhi_epi64(a, a));
+            _mm_cvtsi128_si64(s) as u64
+        })
+    }
 }
 
 impl MulBackend<u64> for Sse42Descriptor {
@@ -2738,6 +3203,18 @@ impl IntBitBackend<u64> for Sse42Descriptor {
     fn shr<const AMOUNT: u32>(self, a: __m128i) -> __m128i {
         sse42_shift!(self, AMOUNT, |a: __m128i| -> __m128i {
             _mm_srl_epi64(a, _mm_cvtsi64_si128(AMOUNT as i64))
+        })
+    }
+    #[inline(always)]
+    fn reduce_or(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            (_mm_cvtsi128_si64(a) | _mm_extract_epi64::<1>(a)) as u64
+        })
+    }
+    #[inline(always)]
+    fn reduce_and(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            (_mm_cvtsi128_si64(a) & _mm_extract_epi64::<1>(a)) as u64
         })
     }
 }
@@ -2869,6 +3346,12 @@ impl I16ExtraBackend for Sse42Descriptor {
     fn i16_mul_wide_take_high(self, a: __m128i, b: __m128i) -> __m128i {
         sse42_call!(self, |a: __m128i, b: __m128i| -> __m128i {
             _mm_mulhi_epi16(a, b)
+        })
+    }
+    #[inline(always)]
+    fn i16_madd_to_i32(self, a: __m128i, b: __m128i) -> __m128i {
+        sse42_call!(self, |a: __m128i, b: __m128i| -> __m128i {
+            _mm_madd_epi16(a, b)
         })
     }
 }

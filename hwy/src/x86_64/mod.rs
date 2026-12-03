@@ -149,6 +149,18 @@ impl SimdDescriptor for Sse42Descriptor {
     }
 
     #[inline(always)]
+    fn prefetch_t0<T: ?Sized>(self, r: &T) {
+        // SAFETY: descriptor invariant guarantees `sse4.2` (which implies `sse`).
+        unsafe { arch_ops::prefetch_t0(r) };
+    }
+
+    #[inline(always)]
+    fn prefetch_et0<T: ?Sized>(self, r: &T) {
+        // SAFETY: descriptor invariant guarantees `sse4.2` (which implies `sse`).
+        unsafe { arch_ops::prefetch_et0(r) };
+    }
+
+    #[inline(always)]
     fn try_sse42<F: TypeFamily<Self> + TypeFamily<Sse42Descriptor>, P, IndRet>(
         self,
         p: P,
@@ -251,6 +263,18 @@ impl SimdDescriptor for AvxDescriptor {
         }
         // SAFETY: descriptor invariant guarantees `avx2,fma,f16c,bmi1,bmi2,lzcnt,sse4.2,popcnt`.
         unsafe { inner(self, f) }
+    }
+
+    #[inline(always)]
+    fn prefetch_t0<T: ?Sized>(self, r: &T) {
+        // SAFETY: descriptor invariant guarantees `sse4.2` (which implies `sse`).
+        unsafe { arch_ops::prefetch_t0(r) };
+    }
+
+    #[inline(always)]
+    fn prefetch_et0<T: ?Sized>(self, r: &T) {
+        // SAFETY: descriptor invariant guarantees `sse4.2` (which implies `sse`).
+        unsafe { arch_ops::prefetch_et0(r) };
     }
 
     #[inline(always)]
@@ -387,6 +411,18 @@ macro_rules! impl_avx512_descriptor {
                 }
                 // SAFETY: descriptor invariant guarantees the target features in `$enable`.
                 unsafe { inner(self, f) }
+            }
+
+            #[inline(always)]
+            fn prefetch_t0<T: ?Sized>(self, r: &T) {
+                // SAFETY: descriptor invariant guarantees `sse4.2` (which implies `sse`).
+                unsafe { arch_ops::prefetch_t0(r) };
+            }
+
+            #[inline(always)]
+            fn prefetch_et0<T: ?Sized>(self, r: &T) {
+                // SAFETY: descriptor invariant guarantees `sse4.2` (which implies `sse`).
+                unsafe { arch_ops::prefetch_et0(r) };
             }
 
             #[inline(always)]
