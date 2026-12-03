@@ -10,10 +10,11 @@ use std::fmt::Debug;
 
 use super::sealed::{
     ComparableElement, CompareBackend, Element, IntBitBackend, IntElement, LaneBackend,
-    U8ExtraBackend,
+    MaskBackend, U8ExtraBackend,
 };
 use super::{
-    F32Vec, I32Vec, SimdDescriptor, SimdDescriptor128, SimdVec, U8Vec, U16Vec, U32Vec, U64Vec,
+    F32Vec, I32Vec, Mask8, SimdDescriptor, SimdDescriptor128, SimdVec, U8Vec, U16Vec, U32Vec,
+    U64Vec, W8, W16, W32, W64,
 };
 
 #[inline(always)]
@@ -865,4 +866,622 @@ pub(crate) fn table_lookup_bf16_8_128<D: SimdDescriptor>(
     table_bytes
         .table_lookup_bytes_or_zero(byte_idx)
         .bitcast::<f32>()
+}
+
+#[inline(always)]
+pub(crate) fn mask_from_bitmask_w8<D: SimdDescriptor>(
+    d: D,
+    bits: u64,
+) -> <D as MaskBackend<W8>>::MaskRaw {
+    const BYTE_SEL: [u8; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    ];
+    const BIT_MASK: [u8; 32] = [
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128, 1,
+        2, 4, 8, 16, 32, 64, 128,
+    ];
+    let sel = U8Vec::load(d, &BYTE_SEL[..U8Vec::<D>::LEN]);
+    let bm = U8Vec::load(d, &BIT_MASK[..U8Vec::<D>::LEN]);
+    let dup = U32Vec::splat(d, bits as u32)
+        .bitcast::<u8>()
+        .table_lookup_bytes_msb0(sel);
+    (dup & bm).eq(bm).raw()
+}
+
+#[inline(always)]
+pub(crate) fn mask_from_bitmask_w16<D: SimdDescriptor>(
+    d: D,
+    bits: u64,
+) -> <D as MaskBackend<W16>>::MaskRaw {
+    const BP16: [u16; 16] = [
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+    ];
+    let bp = U16Vec::load(d, &BP16[..U16Vec::<D>::LEN]);
+    (U16Vec::splat(d, bits as u16) & bp).eq(bp).raw()
+}
+
+#[inline(always)]
+pub(crate) fn mask_from_bitmask_w32<D: SimdDescriptor>(
+    d: D,
+    bits: u64,
+) -> <D as MaskBackend<W32>>::MaskRaw {
+    const BP32: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+    let bp = U32Vec::load(d, &BP32[..U32Vec::<D>::LEN]);
+    (U32Vec::splat(d, bits as u32) & bp).eq(bp).raw()
+}
+
+#[inline(always)]
+pub(crate) fn mask_from_bitmask_w64<D: SimdDescriptor>(
+    d: D,
+    bits: u64,
+) -> <D as MaskBackend<W64>>::MaskRaw {
+    const BP64: [u64; 4] = [1, 2, 4, 8];
+    let bp = U64Vec::load(d, &BP64[..U64Vec::<D>::LEN]);
+    (U64Vec::splat(d, bits) & bp).eq(bp).raw()
+}
+
+#[inline(always)]
+pub(crate) fn u32_table_lookup_lanes_128<D: SimdDescriptor>(
+    d: D,
+    a: U32Vec<D>,
+    indices: U32Vec<D>,
+) -> U32Vec<D> {
+    let byte_idx = ((indices & U32Vec::splat(d, 3)) * U32Vec::splat(d, 0x0404_0404))
+        + U32Vec::splat(d, 0x0302_0100);
+    a.bitcast::<u8>()
+        .table_lookup_bytes_msb0(byte_idx.bitcast::<u8>())
+        .bitcast::<u32>()
+}
+
+#[inline(always)]
+pub(crate) fn u32_two_tables_lookup_lanes_128<D: SimdDescriptor>(
+    d: D,
+    a: U32Vec<D>,
+    b: U32Vec<D>,
+    indices: U32Vec<D>,
+) -> U32Vec<D> {
+    let va = u32_table_lookup_lanes_128(d, a, indices);
+    let vb = u32_table_lookup_lanes_128(d, b, indices);
+    let is_b = indices.shl::<29>().bitcast::<i32>().lt_zero();
+    is_b.if_then_else(vb, va)
+}
+
+const fn make_compress_lut8(hi_half: bool) -> [[u8; 16]; 256] {
+    let mut table = [[0x80u8; 16]; 256];
+    let base = if hi_half { 8 } else { 0 };
+    let mut m = 0usize;
+    while m < 256 {
+        let mut out_i = 0usize;
+        let mut k = 0usize;
+        while k < 8 {
+            if ((m >> k) & 1) != 0 {
+                table[m][out_i] = (base + k) as u8;
+                out_i += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    table
+}
+
+static COMPRESS_LO8: [[u8; 16]; 256] = make_compress_lut8(false);
+static COMPRESS_HI8: [[u8; 16]; 256] = make_compress_lut8(true);
+
+const fn make_compress_lut8_compact(hi_half: bool) -> [[u8; 8]; 256] {
+    let mut table = [[0x80u8; 8]; 256];
+    let base = if hi_half { 8 } else { 0 };
+    let mut m = 0usize;
+    while m < 256 {
+        let mut out_i = 0usize;
+        let mut k = 0usize;
+        while k < 8 {
+            if ((m >> k) & 1) != 0 {
+                table[m][out_i] = (base + k) as u8;
+                out_i += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    table
+}
+
+pub(crate) static COMPRESS_LUT8: [[u8; 8]; 256] = make_compress_lut8_compact(false);
+pub(crate) static COMPRESS_LUT8_HI: [[u8; 8]; 256] = make_compress_lut8_compact(true);
+
+const fn make_compress_u32_4() -> [[u8; 16]; 16] {
+    let mut table = [[0x80u8; 16]; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let mut out_lane = 0usize;
+        let mut k = 0usize;
+        while k < 4 {
+            if ((m >> k) & 1) != 0 {
+                let src = (k * 4) as u8;
+                let dst = out_lane * 4;
+                table[m][dst] = src;
+                table[m][dst + 1] = src + 1;
+                table[m][dst + 2] = src + 2;
+                table[m][dst + 3] = src + 3;
+                out_lane += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    table
+}
+
+pub(crate) static COMPRESS_U32_4: [[u8; 16]; 16] = make_compress_u32_4();
+
+const fn make_compress_u32_8() -> [[u8; 8]; 256] {
+    let mut table = [[0xFFu8; 8]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut out_lane = 0usize;
+        let mut k = 0usize;
+        while k < 8 {
+            if ((m >> k) & 1) != 0 {
+                table[m][out_lane] = k as u8;
+                out_lane += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    table
+}
+
+pub(crate) static COMPRESS_U32_8: [[u8; 8]; 256] = make_compress_u32_8();
+
+#[inline(always)]
+pub(crate) fn u32_expand_zero_default<D: SimdDescriptor>(
+    d: D,
+    mask: <D as MaskBackend<W32>>::MaskRaw,
+    src: <D as LaneBackend<u32>>::Raw,
+) -> <D as LaneBackend<u32>>::Raw {
+    let mask_bits = crate::SimdMask::<W32, D>(mask, d).to_bitmask();
+    let mut s = <u32 as Element>::zero_array::<D>();
+    SimdVec::<u32, D>(src, d).store_array(&mut s);
+    let mut out = <u32 as Element>::zero_array::<D>();
+    let mut k = 0usize;
+    for (i, dst) in out.as_mut().iter_mut().enumerate() {
+        if ((mask_bits >> i) & 1) != 0 {
+            *dst = s.as_ref()[k];
+            k += 1;
+        }
+    }
+    U32Vec::load_array(d, &out).0
+}
+
+#[inline(always)]
+pub(crate) fn u32_compress_zero_default<D: SimdDescriptor>(
+    d: D,
+    mask_bits: u64,
+    src: <D as LaneBackend<u32>>::Raw,
+) -> <D as LaneBackend<u32>>::Raw {
+    let mut s = <u32 as Element>::zero_array::<D>();
+    SimdVec::<u32, D>(src, d).store_array(&mut s);
+    let mut out = <u32 as Element>::zero_array::<D>();
+    let mut k = 0usize;
+    for (i, &val) in s.as_ref().iter().enumerate() {
+        if ((mask_bits >> i) & 1) != 0 {
+            out.as_mut()[k] = val;
+            k += 1;
+        }
+    }
+    U32Vec::load_array(d, &out).0
+}
+
+#[inline(always)]
+pub(crate) fn prepare_u8_table_64_xor<D: SimdDescriptor>(
+    d: D,
+    table: &[u8; 64],
+) -> [<D as LaneBackend<u8>>::Raw; 4] {
+    let r0 = U8Vec::load_dup128_array(d, table[0..16].try_into().unwrap());
+    let r1 = U8Vec::load_dup128_array(d, table[16..32].try_into().unwrap());
+    let r2 = U8Vec::load_dup128_array(d, table[32..48].try_into().unwrap());
+    let r3 = U8Vec::load_dup128_array(d, table[48..64].try_into().unwrap());
+    [r0.0, (r0 ^ r1).0, (r1 ^ r2).0, (r2 ^ r3).0]
+}
+
+#[inline(always)]
+pub(crate) fn u8_table_lookup_64_xor_in_range<D: SimdDescriptor>(
+    d: D,
+    table: [<D as LaneBackend<u8>>::Raw; 4],
+    indices: <D as LaneBackend<u8>>::Raw,
+) -> <D as LaneBackend<u8>>::Raw {
+    let idx: U8Vec<D> = SimdVec(indices, d);
+    let step = U8Vec::splat(d, 16);
+    let i1 = idx - step;
+    let i2 = i1 - step;
+    let i3 = i2 - step;
+    let p0 = SimdVec(table[0], d).table_lookup_bytes_msb0(idx);
+    let p1 = SimdVec(table[1], d).table_lookup_bytes_msb0(i1);
+    let p2 = SimdVec(table[2], d).table_lookup_bytes_msb0(i2);
+    let p3 = SimdVec(table[3], d).table_lookup_bytes_msb0(i3);
+    ((p0 ^ p1) ^ (p2 ^ p3)).0
+}
+
+#[inline(always)]
+pub(crate) fn prepare_u8_table_128_xor<D: SimdDescriptor>(
+    d: D,
+    table: &[u8; 128],
+) -> (
+    [<D as LaneBackend<u8>>::Raw; 4],
+    [<D as LaneBackend<u8>>::Raw; 4],
+) {
+    (
+        prepare_u8_table_64_xor(d, table[..64].try_into().unwrap()),
+        prepare_u8_table_64_xor(d, table[64..].try_into().unwrap()),
+    )
+}
+
+#[inline(always)]
+pub(crate) fn u8_table_lookup_128_xor_in_range<D: SimdDescriptor>(
+    d: D,
+    table: (
+        [<D as LaneBackend<u8>>::Raw; 4],
+        [<D as LaneBackend<u8>>::Raw; 4],
+    ),
+    indices: <D as LaneBackend<u8>>::Raw,
+) -> <D as LaneBackend<u8>>::Raw {
+    let idx: U8Vec<D> = SimdVec(indices, d);
+    let lo: U8Vec<D> = SimdVec(u8_table_lookup_64_xor_in_range(d, table.0, indices), d);
+    let hi_idx = idx - U8Vec::splat(d, 64);
+    let hi: U8Vec<D> = SimdVec(u8_table_lookup_64_xor_in_range(d, table.1, hi_idx.0), d);
+    let is_lo = (idx & U8Vec::splat(d, 0x40)).eq_zero();
+    is_lo.if_then_else(lo, hi).0
+}
+
+#[inline(always)]
+pub(crate) fn u8_expand_zero_default<D: SimdDescriptor>(
+    d: D,
+    mask_bits: u64,
+    src: <D as LaneBackend<u8>>::Raw,
+) -> <D as LaneBackend<u8>>::Raw {
+    let mut s = <u8 as Element>::zero_array::<D>();
+    SimdVec::<u8, D>(src, d).store_array(&mut s);
+    let mut out = <u8 as Element>::zero_array::<D>();
+    let mut k = 0usize;
+    for (i, dst) in out.as_mut().iter_mut().enumerate() {
+        if ((mask_bits >> i) & 1) != 0 {
+            *dst = s.as_ref()[k];
+            k += 1;
+        }
+    }
+    U8Vec::load_array(d, &out).0
+}
+
+#[inline(always)]
+pub(crate) fn u8_expand_merge_default<D: SimdDescriptor>(
+    d: D,
+    base: <D as LaneBackend<u8>>::Raw,
+    mask_bits: u64,
+    src: <D as LaneBackend<u8>>::Raw,
+) -> <D as LaneBackend<u8>>::Raw {
+    let mut s = <u8 as Element>::zero_array::<D>();
+    SimdVec::<u8, D>(src, d).store_array(&mut s);
+    let mut out = <u8 as Element>::zero_array::<D>();
+    SimdVec::<u8, D>(base, d).store_array(&mut out);
+    let mut k = 0usize;
+    for (i, dst) in out.as_mut().iter_mut().enumerate() {
+        if ((mask_bits >> i) & 1) != 0 {
+            *dst = s.as_ref()[k];
+            k += 1;
+        }
+    }
+    U8Vec::load_array(d, &out).0
+}
+
+#[inline(always)]
+pub(crate) fn u8_compress_zero_default<D: SimdDescriptor>(
+    d: D,
+    mask_bits: u64,
+    src: <D as LaneBackend<u8>>::Raw,
+) -> <D as LaneBackend<u8>>::Raw {
+    let mut s = <u8 as Element>::zero_array::<D>();
+    SimdVec::<u8, D>(src, d).store_array(&mut s);
+    let mut out = <u8 as Element>::zero_array::<D>();
+    let mut k = 0usize;
+    for (i, &val) in s.as_ref().iter().enumerate() {
+        if ((mask_bits >> i) & 1) != 0 {
+            out.as_mut()[k] = val;
+            k += 1;
+        }
+    }
+    U8Vec::load_array(d, &out).0
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn u8_compress_store_tail<D: SimdDescriptor>(
+    v: U8Vec<D>,
+    mask: Mask8<D>,
+    dest: &mut [u8],
+) -> usize {
+    const {
+        assert!(D::BYTES <= 64);
+    }
+    let mut tmp = [0u8; 64];
+    let n = v.compress_store(mask, &mut tmp[..D::BYTES]);
+    assert!(
+        dest.len() >= n,
+        "compress_store dest len {} < active lanes {}",
+        dest.len(),
+        n
+    );
+    dest[..n].copy_from_slice(&tmp[..n]);
+    n
+}
+
+#[inline(always)]
+pub(crate) fn u8_compress_store_default<D: SimdDescriptor>(
+    v: U8Vec<D>,
+    mask: Mask8<D>,
+    dest: &mut [u8],
+) -> usize {
+    let d = v.descriptor();
+    let bits = mask.to_bitmask();
+    let total = bits.count_ones() as usize;
+    assert!(
+        dest.len() >= total,
+        "compress_store dest len {} < active lanes {}",
+        dest.len(),
+        total
+    );
+    if total == 0 {
+        return 0;
+    }
+    if D::HAS_FAST_BYTE_EXPAND_COMPRESS {
+        let compressed = v.compress_zero(bits);
+        if dest.len() >= D::BYTES {
+            compressed.store(&mut dest[..D::BYTES]);
+        } else {
+            compressed.store_partial(&mut dest[..total]);
+        }
+        return total;
+    }
+    if D::IS_EMULATED {
+        let mut raw = <u8 as Element>::zero_array::<D>();
+        v.store_array(&mut raw);
+        let mut out = 0usize;
+        for (i, &val) in raw.as_ref().iter().enumerate() {
+            if ((bits >> i) & 1) != 0 {
+                dest[out] = val;
+                out += 1;
+            }
+        }
+        return out;
+    }
+    let mut raw = <u8 as Element>::zero_array::<D>();
+    v.store_array(&mut raw);
+    let d128 = d.maybe_downgrade_128bit();
+    let mut out = 0usize;
+    let blocks128 = D::BYTES / 16;
+    for blk in 0..blocks128 {
+        let blk_bits = (bits >> (blk * 16)) & 0xFFFF;
+        if blk_bits == 0 {
+            continue;
+        }
+        let v16 = U8Vec::load(d128, &raw.as_ref()[blk * 16..blk * 16 + 16]);
+        let m0 = (blk_bits & 0xFF) as usize;
+        let c0 = m0.count_ones() as usize;
+        if c0 != 0 {
+            let ctl0 = U8Vec::load(d128, &COMPRESS_LO8[m0]);
+            let lo = v16.table_lookup_bytes_msb0(ctl0);
+            if dest.len() - out >= 16 {
+                lo.store(&mut dest[out..out + 16]);
+            } else {
+                lo.store_partial(&mut dest[out..out + c0]);
+            }
+            out += c0;
+        }
+        let m1 = (blk_bits >> 8) as usize;
+        let c1 = m1.count_ones() as usize;
+        if c1 != 0 {
+            let ctl1 = U8Vec::load(d128, &COMPRESS_HI8[m1]);
+            let hi = v16.table_lookup_bytes_msb0(ctl1);
+            if dest.len() - out >= 16 {
+                hi.store(&mut dest[out..out + 16]);
+            } else {
+                hi.store_partial(&mut dest[out..out + c1]);
+            }
+            out += c1;
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn u8_partition_store_tail<D: SimdDescriptor>(
+    v: U8Vec<D>,
+    mask: Mask8<D>,
+    left: &mut [u8],
+    right: &mut [u8],
+) -> (usize, usize) {
+    const {
+        assert!(D::BYTES <= 64);
+    }
+    let mut tmp_l = [0u8; 64];
+    let mut tmp_r = [0u8; 64];
+    let (nl, nr) = v.partition_store(mask, &mut tmp_l[..D::BYTES], &mut tmp_r[..D::BYTES]);
+    assert!(
+        left.len() >= nl && right.len() >= nr,
+        "partition_store dest lens ({}, {}) < active lanes ({}, {})",
+        left.len(),
+        right.len(),
+        nl,
+        nr
+    );
+    left[..nl].copy_from_slice(&tmp_l[..nl]);
+    right[..nr].copy_from_slice(&tmp_r[..nr]);
+    (nl, nr)
+}
+
+#[inline(always)]
+pub(crate) fn u8_partition_store_default<D: SimdDescriptor>(
+    v: U8Vec<D>,
+    mask: Mask8<D>,
+    left: &mut [u8],
+    right: &mut [u8],
+) -> (usize, usize) {
+    let nl = v.compress_store(mask, left);
+    let nr = v.compress_store(!mask, right);
+    (nl, nr)
+}
+
+#[inline(always)]
+pub(crate) fn u32_msb_to_bitmask_default<D: SimdDescriptor>(
+    d: D,
+    a: <D as LaneBackend<u32>>::Raw,
+) -> u64 {
+    SimdVec::<u32, D>(a, d)
+        .bitcast::<i32>()
+        .lt_zero()
+        .to_bitmask()
+}
+
+#[inline(always)]
+pub(crate) fn popcount_bytes_lt16(slice: &[u8]) -> usize {
+    let len = slice.len();
+    if len >= 8 {
+        let lo = u64::from_le_bytes(*slice.first_chunk::<8>().unwrap());
+        let hi = u64::from_le_bytes(*slice[len - 8..].first_chunk::<8>().unwrap());
+        let overlap_bits = (16 - len) * 8;
+        let hi_uniq = (hi >> 1) >> (overlap_bits - 1);
+        return (lo.count_ones() + hi_uniq.count_ones()) as usize;
+    }
+    if len >= 4 {
+        let lo = u32::from_le_bytes(*slice.first_chunk::<4>().unwrap());
+        let hi = u32::from_le_bytes(*slice[len - 4..].first_chunk::<4>().unwrap());
+        let overlap_bits = (8 - len) * 8;
+        let hi_uniq = (hi >> 1) >> (overlap_bits - 1);
+        return (lo.count_ones() + hi_uniq.count_ones()) as usize;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let b0 = slice[0] as u32;
+    let b1 = (slice[len - 1] as u32) & 0u32.wrapping_sub((len > 1) as u32);
+    let b2 = (slice[len >> 1] as u32) & 0u32.wrapping_sub((len > 2) as u32);
+    (b0 | (b1 << 8) | (b2 << 16)).count_ones() as usize
+}
+
+#[inline(always)]
+pub(crate) fn popcount_bytes_lt32(slice: &[u8]) -> usize {
+    let len = slice.len();
+    if len >= 16 {
+        let s0 = u64::from_le_bytes(*slice[0..8].first_chunk::<8>().unwrap()).count_ones() as usize;
+        let s1 =
+            u64::from_le_bytes(*slice[8..16].first_chunk::<8>().unwrap()).count_ones() as usize;
+        if len >= 24 {
+            let s2 = u64::from_le_bytes(*slice[16..24].first_chunk::<8>().unwrap()).count_ones()
+                as usize;
+            let hi = u64::from_le_bytes(*slice[len - 8..].first_chunk::<8>().unwrap());
+            let hi_uniq = (hi >> 1) >> ((32 - len) * 8 - 1);
+            s0 + s1 + s2 + hi_uniq.count_ones() as usize
+        } else {
+            let hi = u64::from_le_bytes(*slice[len - 8..].first_chunk::<8>().unwrap());
+            let hi_uniq = (hi >> 1) >> ((24 - len) * 8 - 1);
+            s0 + s1 + hi_uniq.count_ones() as usize
+        }
+    } else {
+        popcount_bytes_lt16(slice)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn popcount_bytes_lt64(mut slice: &[u8]) -> usize {
+    let mut total = 0usize;
+    if slice.len() >= 32 {
+        let (head, tail) = slice.split_at(32);
+        total += u64::from_ne_bytes(head[0..8].try_into().unwrap()).count_ones() as usize
+            + u64::from_ne_bytes(head[8..16].try_into().unwrap()).count_ones() as usize
+            + u64::from_ne_bytes(head[16..24].try_into().unwrap()).count_ones() as usize
+            + u64::from_ne_bytes(head[24..32].try_into().unwrap()).count_ones() as usize;
+        slice = tail;
+    }
+    total + popcount_bytes_lt32(slice)
+}
+
+#[inline(always)]
+pub(crate) fn popcount_bytes_generic(slice: &[u8]) -> usize {
+    let mut total = 0usize;
+    let mut chunks32 = slice.chunks_exact(32);
+    let (mut a0, mut a1, mut a2, mut a3) = (0usize, 0usize, 0usize, 0usize);
+    for c in &mut chunks32 {
+        a0 += u64::from_ne_bytes(c[0..8].try_into().unwrap()).count_ones() as usize;
+        a1 += u64::from_ne_bytes(c[8..16].try_into().unwrap()).count_ones() as usize;
+        a2 += u64::from_ne_bytes(c[16..24].try_into().unwrap()).count_ones() as usize;
+        a3 += u64::from_ne_bytes(c[24..32].try_into().unwrap()).count_ones() as usize;
+    }
+    total += (a0 + a1) + (a2 + a3);
+    let mut chunks8 = chunks32.remainder().chunks_exact(8);
+    for c in &mut chunks8 {
+        total += u64::from_ne_bytes(c.try_into().unwrap()).count_ones() as usize;
+    }
+    for &b in chunks8.remainder() {
+        total += b.count_ones() as usize;
+    }
+    total
+}
+
+#[inline(always)]
+pub(crate) fn popcount_bytes_u8_simd<D: SimdDescriptor>(d: D, slice: &[u8]) -> usize {
+    let step = D::BYTES;
+    if slice.len() < step {
+        return if step >= 64 {
+            popcount_bytes_lt64(slice)
+        } else if step >= 32 {
+            popcount_bytes_lt32(slice)
+        } else {
+            popcount_bytes_lt16(slice)
+        };
+    }
+    let step4 = 4 * step;
+    let zero = U8Vec::zero(d);
+    // 15 iterations * 8 max bits/byte = 120; `(a0 + a1)` <= 240 <= 255.
+    let batch_bytes = 15 * step4;
+    let full4 = (slice.len() / step4) * step4;
+    let (vec4_area, after4) = slice.split_at(full4);
+    let mut sum = 0usize;
+    for block in vec4_area.chunks(batch_bytes) {
+        let mut a0 = zero;
+        let mut a1 = zero;
+        let mut a2 = zero;
+        let mut a3 = zero;
+        for ch in block.chunks_exact(step4) {
+            let (c01, c23) = ch.split_at(2 * step);
+            let (c0, c1) = c01.split_at(step);
+            let (c2, c3) = c23.split_at(step);
+            a0 += U8Vec::load(d, c0).count_ones();
+            a1 += U8Vec::load(d, c1).count_ones();
+            a2 += U8Vec::load(d, c2).count_ones();
+            a3 += U8Vec::load(d, c3).count_ones();
+        }
+        sum += ((a0 + a1).sum_to_u64() + (a2 + a3).sum_to_u64()) as usize;
+    }
+    let mut v_chunks = after4.chunks_exact(step);
+    if after4.len() >= step {
+        let mut a_rem = zero;
+        for ch in &mut v_chunks {
+            a_rem += U8Vec::load(d, ch).count_ones();
+        }
+        sum += a_rem.sum_to_u64() as usize;
+    }
+    let rem = v_chunks.remainder();
+    if !rem.is_empty() {
+        sum += if step >= 64 {
+            popcount_bytes_lt64(rem)
+        } else if step >= 32 {
+            popcount_bytes_lt32(rem)
+        } else {
+            popcount_bytes_lt16(rem)
+        };
+    }
+    sum
 }

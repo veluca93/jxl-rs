@@ -1886,6 +1886,13 @@ fn test_simd_dispatch_descriptors_and_cold() {
         (D::BYTES, D::IS_EMULATED)
     }
 
+    #[crate::simd_dispatch(dispatch_selected_icl, descriptors = [Avx512Icl, Avx, Neon, Simd128])]
+    fn selected_icl_impl<D: SimdDescriptor>(_d: D, x: &mut [u32; 2]) -> (usize, bool) {
+        x[0] += 1;
+        x[1] += D::BYTES as u32;
+        (D::BYTES, D::IS_EMULATED)
+    }
+
     #[crate::simd_dispatch(dispatch_with_cold, cold = [Sse42])]
     fn cold_impl<D: SimdDescriptor>(_d: D, x: u32) -> u32 {
         x + D::BYTES as u32
@@ -1894,13 +1901,6 @@ fn test_simd_dispatch_descriptors_and_cold() {
     #[crate::simd_dispatch(dispatch_emu_only, descriptors = [Emu128])]
     fn emu_only_impl<D: SimdDescriptor>(_d: D, x: u32) -> (usize, bool, u32) {
         (D::BYTES, D::IS_EMULATED, x * 3)
-    }
-
-    #[crate::simd_dispatch(dispatch_selected_icl, descriptors = [Avx512Icl, Avx, Neon, Simd128])]
-    fn selected_icl_impl<D: SimdDescriptor>(_d: D, x: &mut [u32; 2]) -> (usize, bool) {
-        x[0] += 1;
-        x[1] += D::BYTES as u32;
-        (D::BYTES, D::IS_EMULATED)
     }
 
     let mut arr = [10, 20];
@@ -2214,79 +2214,6 @@ fn test_ge_le_float<D: SimdDescriptor>(d: D) {
     check_ge_le_for_float::<f64, D>(d, &f64_special);
 }
 
-#[test]
-fn test_avx512_tier_split_and_default_dispatch() {
-    #[crate::simd_dispatch(dispatch_default_info)]
-    fn default_info_impl<D: SimdDescriptor>(_d: D) -> (usize, bool, std::any::TypeId) {
-        (D::BYTES, D::IS_EMULATED, std::any::TypeId::of::<D>())
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn shared_512<const ICL: bool>(_d: crate::Avx512<ICL>, x: u32) -> (u32, bool) {
-        (x + 512, ICL)
-    }
-
-    #[simd_specialize(
-        Avx512IclDescriptor => shared_512,
-        Avx512Descriptor => shared_512,
-    )]
-    fn dispatch_shared_512<D: SimdDescriptor>(_d: D, x: u32) -> (u32, bool) {
-        (x, false)
-    }
-
-    assert_eq!(
-        dispatch_shared_512(Emu128Descriptor::new().unwrap(), 7),
-        (7, false)
-    );
-
-    let info = dispatch_default_info();
-    #[cfg(target_arch = "x86_64")]
-    {
-        const {
-            assert!(crate::Avx512IclDescriptor::BYTES == 64);
-            assert!(crate::Avx512Descriptor::BYTES == 64);
-        }
-        assert_ne!(
-            std::any::TypeId::of::<crate::Avx512Descriptor>(),
-            std::any::TypeId::of::<crate::Avx512IclDescriptor>()
-        );
-        #[cfg(feature = "all-simd")]
-        const {
-            assert!(cfg!(feature = "avx512icl"));
-        }
-        if let Some(d) = crate::Avx512Descriptor::new() {
-            assert_eq!(format!("{d:?}"), "Avx512Descriptor");
-            assert_eq!(dispatch_shared_512(d, 7), (519, false));
-        }
-        if let Some(icl) = crate::Avx512IclDescriptor::new() {
-            assert_eq!(format!("{icl:?}"), "Avx512IclDescriptor");
-            assert!(crate::Avx512Descriptor::new().is_some());
-            let _: crate::Avx512Descriptor = icl.as_avx512();
-            let _: crate::AvxDescriptor = icl.as_avx();
-            assert_eq!(dispatch_shared_512(icl, 7), (519, true));
-        }
-        let expected = if cfg!(feature = "avx512icl") && crate::Avx512IclDescriptor::new().is_some()
-        {
-            (
-                64,
-                false,
-                std::any::TypeId::of::<crate::Avx512IclDescriptor>(),
-            )
-        } else if cfg!(feature = "avx512") && crate::Avx512Descriptor::new().is_some() {
-            (64, false, std::any::TypeId::of::<crate::Avx512Descriptor>())
-        } else if cfg!(feature = "avx") && crate::AvxDescriptor::new().is_some() {
-            (32, false, std::any::TypeId::of::<crate::AvxDescriptor>())
-        } else if cfg!(feature = "sse42") && crate::Sse42Descriptor::new().is_some() {
-            (16, false, std::any::TypeId::of::<crate::Sse42Descriptor>())
-        } else {
-            (16, true, std::any::TypeId::of::<crate::Emu128Descriptor>())
-        };
-        assert_eq!(info, expected);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = info;
-}
-
 fn check_broadcast_128<T, D>(d: D, block: &SimdBlock128<T>)
 where
     T: SimdElement + PartialEq + std::fmt::Debug,
@@ -2309,6 +2236,15 @@ where
             got,
             slice[i % slice.len()],
             "load_dup128 lane={i} len={len}"
+        );
+    }
+    let v128 = SimdVec::<T, D::Descriptor128>::load(d.maybe_downgrade_128bit(), slice);
+    SimdVec::<T, D>::broadcast_128(d, v128).store(&mut out);
+    for (i, &got) in out.iter().enumerate() {
+        assert_eq!(
+            got,
+            slice[i % slice.len()],
+            "broadcast_128 lane={i} len={len}"
         );
     }
 }
@@ -2566,4 +2502,955 @@ fn test_mask_pack_2_4<D: SimdDescriptor>(d: D) {
     check_pack2::<W64, u64, D>(d, 0, 1);
     check_pack4::<W32, u32, D>(d, 0, 1);
     check_pack4::<W64, u64, D>(d, 0, 1);
+}
+
+#[simd_test]
+fn test_load_dup128_and_msb0_and_table64<D: SimdDescriptor>(d: D) {
+    let bytes16: [u8; 16] = std::array::from_fn(|i| (i * 11 + 3) as u8);
+    let mut out8 = vec![0u8; U8Vec::<D>::LEN];
+    U8Vec::load_dup128(d, &bytes16).store(&mut out8);
+    for (i, &b) in out8.iter().enumerate() {
+        assert_eq!(b, bytes16[i % 16], "load_dup128 u8 lane={i}");
+    }
+    U8Vec::load_dup128_array(d, &bytes16).store(&mut out8);
+    for (i, &b) in out8.iter().enumerate() {
+        assert_eq!(b, bytes16[i % 16], "load_dup128_array lane={i}");
+    }
+
+    let u32_4 = [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    let mut out32 = vec![0u32; U32Vec::<D>::LEN];
+    U32Vec::load_dup128(d, &u32_4).store(&mut out32);
+    for (i, &w) in out32.iter().enumerate() {
+        assert_eq!(w, u32_4[i % 4], "load_dup128 u32 lane={i}");
+    }
+
+    // `table_lookup_bytes_msb0` across values with bit 7 cleared (>15 aliases low nibble) and set
+    // (0).
+    let tbl: Vec<u8> = (0..U8Vec::<D>::LEN).map(|i| (i * 5 + 7) as u8).collect();
+    let idx_cases = [0u8, 1, 15, 16, 17, 31, 63, 127, 128, 129, 255];
+    let idx: Vec<u8> = (0..U8Vec::<D>::LEN)
+        .map(|i| idx_cases[i % idx_cases.len()])
+        .collect();
+    U8Vec::load(d, &tbl)
+        .table_lookup_bytes_msb0(U8Vec::load(d, &idx))
+        .store(&mut out8);
+    for i in 0..U8Vec::<D>::LEN {
+        let lane_base = (i / 16) * 16;
+        let expected = if (idx[i] & 0x80) != 0 {
+            0
+        } else {
+            tbl[lane_base + (idx[i] & 0x0F) as usize]
+        };
+        assert_eq!(out8[i], expected, "msb0 lane={i} idx={:#x}", idx[i]);
+    }
+
+    // `U8Table64::lookup_in_range` and `U8Table64::lookup` across all 64 indices.
+    let table64: [u8; 64] = std::array::from_fn(|i| ((i * 37 + 19) & 0xFF) as u8);
+    let prepared = U8Vec::prepare_table_64(d, &table64);
+    for base in (0..64).step_by(U8Vec::<D>::LEN.min(64)) {
+        let idxs: Vec<u8> = (0..U8Vec::<D>::LEN)
+            .map(|k| ((base + k) % 64) as u8)
+            .collect();
+        prepared
+            .lookup_in_range(U8Vec::load(d, &idxs))
+            .store(&mut out8);
+        for k in 0..U8Vec::<D>::LEN {
+            assert_eq!(out8[k], table64[idxs[k] as usize]);
+        }
+        let high_idxs: Vec<u8> = idxs.iter().map(|&x| x | 0xC0).collect();
+        prepared.lookup(U8Vec::load(d, &high_idxs)).store(&mut out8);
+        for k in 0..U8Vec::<D>::LEN {
+            assert_eq!(out8[k], table64[(high_idxs[k] & 0x3F) as usize]);
+        }
+    }
+}
+
+fn check_from_bitmask_width<W: MaskWidth, D: SimdDescriptor>(d: D) {
+    let len = SimdMask::<W, D>::LEN;
+    let full = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+    assert_eq!(SimdMask::<W, D>::from_bitmask(d, 0).to_bitmask(), 0);
+    assert_eq!(
+        SimdMask::<W, D>::from_bitmask(d, u64::MAX).to_bitmask(),
+        full
+    );
+    for n in 0..=len + 2 {
+        let exp = if n.min(len) >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << n.min(len)) - 1
+        };
+        assert_eq!(
+            SimdMask::<W, D>::first_n(d, n).to_bitmask(),
+            exp,
+            "first_n({n}) len={len}"
+        );
+    }
+    for lane in 0..len {
+        let b = 1u64 << lane;
+        assert_eq!(SimdMask::<W, D>::from_bitmask(d, b).to_bitmask(), b);
+    }
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let raw: u64 = u.arbitrary()?;
+        assert_eq!(
+            SimdMask::<W, D>::from_bitmask(d, raw).to_bitmask(),
+            raw & full
+        );
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_mask_from_bitmask_and_u32_lane_tables<D: SimdDescriptor>(d: D) {
+    check_from_bitmask_width::<W8, D>(d);
+    check_from_bitmask_width::<W16, D>(d);
+    check_from_bitmask_width::<W32, D>(d);
+    check_from_bitmask_width::<W64, D>(d);
+
+    let len = U32Vec::<D>::LEN;
+    let a: Vec<u32> = (0..len).map(|i| 0x1000_0000 + i as u32 * 13).collect();
+    let b: Vec<u32> = (0..len).map(|i| 0x2000_0000 + i as u32 * 29).collect();
+    let va = U32Vec::load(d, &a);
+    let vb = U32Vec::load(d, &b);
+    let mut out = vec![0u32; len];
+
+    for shift in 0..(2 * len) {
+        let idxs: Vec<u32> = (0..len).map(|i| ((i + shift) ^ 1) as u32).collect();
+        let vi = U32Vec::load(d, &idxs);
+        va.table_lookup_lanes(vi).store(&mut out);
+        for k in 0..len {
+            assert_eq!(out[k], a[(idxs[k] as usize) & (len - 1)]);
+        }
+        U32Vec::two_tables_lookup_lanes(va, vb, vi).store(&mut out);
+        for k in 0..len {
+            let idx = (idxs[k] as usize) & (2 * len - 1);
+            let exp = if idx < len { a[idx] } else { b[idx - len] };
+            assert_eq!(out[k], exp);
+        }
+    }
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let mut idxs = vec![0u32; len];
+        for x in &mut idxs {
+            *x = u.arbitrary()?;
+        }
+        let vi = U32Vec::load(d, &idxs);
+        va.table_lookup_lanes(vi).store(&mut out);
+        for k in 0..len {
+            assert_eq!(out[k], a[(idxs[k] as usize) & (len - 1)]);
+        }
+        U32Vec::two_tables_lookup_lanes(va, vb, vi).store(&mut out);
+        for k in 0..len {
+            let idx = (idxs[k] as usize) & (2 * len - 1);
+            let exp = if idx < len { a[idx] } else { b[idx - len] };
+            assert_eq!(out[k], exp);
+        }
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_u8_compress_store<D: SimdDescriptor>(d: D) {
+    let len = U8Vec::<D>::LEN;
+    let src: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
+    let v = U8Vec::load(d, &src);
+
+    let full_bits = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+    let mut patterns = vec![
+        0u64,
+        full_bits,
+        1u64,
+        1u64 << (len - 1),
+        0x5555_5555_5555_5555u64 & full_bits,
+        0xAAAA_AAAA_AAAA_AAAAu64 & full_bits,
+        0x00FF_0F0F_F00F_1234u64 & full_bits,
+    ];
+    for step in 0..len {
+        patterns.push(1u64 << step);
+    }
+
+    for &pat in &patterns {
+        let mask = crate::Mask8::<D>::from_bitmask(d, pat);
+        let expected: Vec<u8> = src
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| if ((pat >> i) & 1) != 0 { Some(b) } else { None })
+            .collect();
+
+        // Exact-sized destination buffer (no extra slack).
+        let mut exact = vec![0xCCu8; expected.len()];
+        let w_exact = v.compress_store(mask, &mut exact);
+        assert_eq!(w_exact, expected.len());
+        assert_eq!(exact, expected);
+
+        // Over-provisioned destination buffer (slack path, verifying sentinel tail is fine).
+        let mut slack = vec![0xAAu8; len + 32];
+        let w_slack = v.compress_store(mask, &mut slack);
+        assert_eq!(w_slack, expected.len());
+        assert_eq!(&slack[..w_slack], expected.as_slice());
+
+        // Exact D::BYTES destination buffer (hits register fast path even at exact `D::BYTES`).
+        let mut bytes_exact = vec![0x55u8; len];
+        let w_bytes = v.compress_store(mask, &mut bytes_exact);
+        assert_eq!(w_bytes, expected.len());
+        assert_eq!(&bytes_exact[..w_bytes], expected.as_slice());
+    }
+}
+
+#[simd_test]
+fn test_load_2x128<D: SimdDescriptor>(d: D) {
+    if D::BYTES < 32 {
+        return;
+    }
+    let lo: [u8; 16] = std::array::from_fn(|i| (10 + i) as u8);
+    let hi: [u8; 16] = std::array::from_fn(|i| (100 + i) as u8);
+    let mut out = vec![0u8; D::BYTES];
+    U8Vec::load_2x128_array(d, &lo, &hi).store(&mut out);
+    assert_eq!(&out[..16], &lo);
+    assert_eq!(&out[16..32], &hi);
+    for &b in &out[32..] {
+        assert_eq!(b, 0);
+    }
+}
+
+#[simd_test]
+fn test_u8_table_64_128_and_expand_compress<D: SimdDescriptor>(d: D) {
+    let mut table128 = [0u8; 128];
+    for (i, slot) in table128.iter_mut().enumerate() {
+        *slot = ((i * 37 + 13) & 0xFF) as u8;
+    }
+    let table64: [u8; 64] = table128[..64].try_into().unwrap();
+    let prep64 = U8Vec::prepare_table_64(d, &table64);
+    let prep128 = U8Vec::prepare_table_128(d, &table128);
+
+    let mut idx_arr = vec![0u8; D::BYTES];
+    let mut src_arr = vec![0u8; D::BYTES];
+    let mut base_arr = vec![0u8; D::BYTES];
+    for i in 0..D::BYTES {
+        idx_arr[i] = ((i * 29 + 5) & 0xFF) as u8;
+        src_arr[i] = (i * 7 + 1) as u8;
+        base_arr[i] = (200usize.wrapping_sub(i)) as u8;
+    }
+
+    let idx = U8Vec::load(d, &idx_arr);
+    let mut out64 = vec![0u8; D::BYTES];
+    prep64.lookup(idx).store(&mut out64);
+    let mut out128 = vec![0u8; D::BYTES];
+    prep128.lookup(idx).store(&mut out128);
+    let mut out64_ir = vec![0u8; D::BYTES];
+    prep64
+        .lookup_in_range(idx & U8Vec::splat(d, 0x3F))
+        .store(&mut out64_ir);
+    let mut out128_ir = vec![0u8; D::BYTES];
+    prep128
+        .lookup_in_range(idx & U8Vec::splat(d, 0x7F))
+        .store(&mut out128_ir);
+
+    for i in 0..D::BYTES {
+        let v = idx_arr[i];
+        assert_eq!(out64[i], table64[(v & 0x3F) as usize]);
+        assert_eq!(out64_ir[i], table64[(v & 0x3F) as usize]);
+        assert_eq!(out128[i], table128[(v & 0x7F) as usize]);
+        assert_eq!(out128_ir[i], table128[(v & 0x7F) as usize]);
+    }
+
+    let src = U8Vec::load(d, &src_arr);
+    let base = U8Vec::load(d, &base_arr);
+    for mask_bits in [
+        0u64,
+        !0u64,
+        0xAAAA_5555_0F0F_3333u64,
+        0x1234_5678_9ABC_DEF0u64,
+    ] {
+        let mut ez = vec![0u8; D::BYTES];
+        src.expand_zero(mask_bits).store(&mut ez);
+        let mut lez = vec![0u8; D::BYTES];
+        U8Vec::load_expand_zero(d, mask_bits, &src_arr).store(&mut lez);
+        let mut em = vec![0u8; D::BYTES];
+        src.expand_merge(base, mask_bits).store(&mut em);
+        let mut lem = vec![0u8; D::BYTES];
+        U8Vec::load_expand_merge(d, base, mask_bits, &src_arr).store(&mut lem);
+        let mut cz = vec![0u8; D::BYTES];
+        src.compress_zero(mask_bits).store(&mut cz);
+
+        let mut k = 0usize;
+        let mut ck = 0usize;
+        let mut exp_cz = vec![0u8; D::BYTES];
+        for i in 0..D::BYTES {
+            let bit = ((mask_bits >> i) & 1) != 0;
+            assert_eq!(ez[i], if bit { src_arr[k] } else { 0 });
+            assert_eq!(lez[i], ez[i]);
+            assert_eq!(em[i], if bit { src_arr[k] } else { base_arr[i] });
+            assert_eq!(lem[i], em[i]);
+            if bit {
+                k += 1;
+                exp_cz[ck] = src_arr[i];
+                ck += 1;
+            }
+        }
+        assert_eq!(cz, exp_cz);
+    }
+}
+
+#[simd_test]
+fn test_count_ones_sum_to_u64_and_slide_up<D: SimdDescriptor>(d: D) {
+    let bytes: Vec<u8> = (0..D::BYTES)
+        .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+        .collect();
+    let vu8 = U8Vec::load(d, &bytes);
+    let expected_sum: u64 = bytes.iter().map(|&b| b as u64).sum();
+    assert_eq!(vu8.sum_to_u64(), expected_sum);
+
+    // Check hardware/fallback count_ones across all signed/unsigned integer widths.
+    let mut c_u8 = vec![0u8; D::BYTES];
+    vu8.count_ones().store(&mut c_u8);
+    for i in 0..D::BYTES {
+        assert_eq!(c_u8[i], bytes[i].count_ones() as u8);
+    }
+
+    let i8s: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
+    let mut c_i8 = vec![0i8; D::BYTES];
+    I8Vec::load(d, &i8s).count_ones().store(&mut c_i8);
+    for i in 0..D::BYTES {
+        assert_eq!(c_i8[i], i8s[i].count_ones() as i8);
+    }
+
+    let u16s: Vec<u16> = (0..U16Vec::<D>::LEN)
+        .map(|i| ((i * 0x1357 + 0x9AB) & 0xFFFF) as u16)
+        .collect();
+    let mut c_u16 = vec![0u16; U16Vec::<D>::LEN];
+    U16Vec::load(d, &u16s).count_ones().store(&mut c_u16);
+    for i in 0..u16s.len() {
+        assert_eq!(c_u16[i], u16s[i].count_ones() as u16);
+    }
+
+    let u32s: Vec<u32> = (0..U32Vec::<D>::LEN)
+        .map(|i| (i as u32).wrapping_mul(0x9E37_79B9))
+        .collect();
+    let mut c_u32 = vec![0u32; U32Vec::<D>::LEN];
+    U32Vec::load(d, &u32s).count_ones().store(&mut c_u32);
+    for i in 0..u32s.len() {
+        assert_eq!(c_u32[i], u32s[i].count_ones());
+    }
+
+    let u64s: Vec<u64> = (0..U64Vec::<D>::LEN)
+        .map(|i| (i as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ 1)
+        .collect();
+    let mut c_u64 = vec![0u64; U64Vec::<D>::LEN];
+    U64Vec::load(d, &u64s).count_ones().store(&mut c_u64);
+    for i in 0..u64s.len() {
+        assert_eq!(c_u64[i], u64s[i].count_ones() as u64);
+    }
+
+    macro_rules! check_slide_up {
+        ($blocks:expr) => {{
+            let mut got = vec![0u8; D::BYTES];
+            vu8.slide_up_128_blocks::<$blocks>().store(&mut got);
+            let shift = $blocks * 16;
+            for i in 0..D::BYTES {
+                let exp = if i < shift { 0 } else { bytes[i - shift] };
+                assert_eq!(got[i], exp, "blocks={} lane={}", $blocks, i);
+            }
+        }};
+    }
+    check_slide_up!(0);
+    check_slide_up!(1);
+    check_slide_up!(2);
+    check_slide_up!(3);
+    check_slide_up!(4);
+
+    macro_rules! check_shift_bytes_up_in_128 {
+        ($shift:expr) => {{
+            let shift: usize = $shift;
+            let mut got = vec![0u8; D::BYTES];
+            vu8.shift_bytes_up_in_128::<$shift>().store(&mut got);
+            for (i, &got_b) in got.iter().enumerate() {
+                let in_lane = i % 16;
+                let exp = if in_lane < shift { 0 } else { bytes[i - shift] };
+                assert_eq!(got_b, exp, "shift={shift} lane={i}");
+            }
+        }};
+    }
+    check_shift_bytes_up_in_128!(0);
+    check_shift_bytes_up_in_128!(1);
+    check_shift_bytes_up_in_128!(2);
+    check_shift_bytes_up_in_128!(4);
+    check_shift_bytes_up_in_128!(8);
+    check_shift_bytes_up_in_128!(15);
+    check_shift_bytes_up_in_128!(16);
+}
+
+#[simd_test]
+fn test_u8_compress_store_buffer_sizes<D: SimdDescriptor>(d: D) {
+    let len = U8Vec::<D>::LEN;
+    let src: Vec<u8> = (0..len).map(|i| (i * 11 + 3) as u8).collect();
+    let v = U8Vec::load(d, &src);
+    let full_bits = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+    let mut masks = vec![0u64, full_bits, 0xAAAA_AAAA_AAAA_AAAAu64 & full_bits, 1u64];
+    for bit in 0..len {
+        masks.push(1u64 << bit);
+    }
+    for pat in masks {
+        let mask = crate::Mask8::from_bitmask(d, pat);
+        let expected: Vec<u8> = src
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, b)| (((pat >> i) & 1) != 0).then_some(b))
+            .collect();
+        for cap in expected.len()..=(len + 4).min(72) {
+            let mut dst = vec![0x99u8; cap];
+            let w = v.compress_store(mask, &mut dst);
+            assert_eq!(w, expected.len());
+            assert_eq!(&dst[..w], expected.as_slice());
+        }
+    }
+}
+
+#[simd_test]
+fn test_u32_compress_zero<D: SimdDescriptor>(d: D) {
+    let len = U32Vec::<D>::LEN;
+    let src_arr: Vec<u32> = (0..len)
+        .map(|i| 0x1020_3000u32 + (i as u32) * 0x0102_0305u32)
+        .collect();
+    let v = U32Vec::load(d, &src_arr);
+    let mut patterns: Vec<u64> = if len <= 8 {
+        (0..(1u64 << len)).collect()
+    } else {
+        let mut p: Vec<u64> = (0u64..256).collect();
+        p.extend([
+            0u64,
+            u64::MAX,
+            0xFFFF,
+            0xAAAA,
+            0x5555,
+            0xF00F,
+            0x0FF0,
+            0x8001,
+            0xCAFE_BABEu64,
+        ]);
+        for bit in 0..len {
+            p.push(1u64 << bit);
+            p.push(!(1u64 << bit));
+        }
+        p
+    };
+    patterns.push(u64::MAX);
+    let mut got = vec![0u32; len];
+    for mask_bits in patterns {
+        v.compress_zero(mask_bits).store(&mut got);
+        let mut exp = vec![0u32; len];
+        let mut k = 0usize;
+        for (i, &val) in src_arr.iter().enumerate() {
+            if ((mask_bits >> i) & 1) != 0 {
+                exp[k] = val;
+                k += 1;
+            }
+        }
+        assert_eq!(
+            got, exp,
+            "u32 compress_zero mismatch for mask {mask_bits:#x}"
+        );
+    }
+}
+
+#[simd_test]
+fn test_u8_compress_store_short_dest_panics<D: SimdDescriptor>(d: D) {
+    let len = U8Vec::<D>::LEN;
+    let src: Vec<u8> = (0..len).map(|i| i as u8).collect();
+    let v = U8Vec::load(d, &src);
+    let mask = crate::Mask8::from_bitmask(d, 0x0F);
+    let mut short_dst = [0u8; 3];
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = v.compress_store(mask, &mut short_dst);
+    }))
+    .expect_err("compress_store with len < active lanes should panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&'static str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("compress_store dest len"),
+        "unexpected panic message: {msg:?}"
+    );
+}
+
+#[simd_test]
+fn test_lt16_or_msb_concat_even_and_u32_load_expand<D: SimdDescriptor>(d: D) {
+    let b_len = U8Vec::<D>::LEN;
+    let tbl: Vec<u8> = (0..b_len).map(|i| (i * 9 + 11) as u8).collect();
+    let valid_idx = [0u8, 1, 5, 15, 128, 129, 200, 255];
+    let idx: Vec<u8> = (0..b_len).map(|i| valid_idx[i % valid_idx.len()]).collect();
+    let mut out8 = vec![0u8; b_len];
+    U8Vec::load(d, &tbl)
+        .table_lookup_bytes_lt16_or_msb(U8Vec::load(d, &idx))
+        .store(&mut out8);
+    for i in 0..b_len {
+        let lane_base = (i / 16) * 16;
+        let exp = if idx[i] < 16 {
+            tbl[lane_base + idx[i] as usize]
+        } else {
+            0
+        };
+        assert_eq!(out8[i], exp, "lt16_or_msb lane={i}");
+    }
+
+    let lo: Vec<u8> = (0..b_len).map(|i| (i * 3 + 1) as u8).collect();
+    let hi: Vec<u8> = (0..b_len).map(|i| (i * 5 + 7) as u8).collect();
+    U8Vec::concat_even_bytes(U8Vec::load(d, &lo), U8Vec::load(d, &hi)).store(&mut out8);
+    let half = b_len / 2;
+    for i in 0..half {
+        assert_eq!(out8[i], lo[2 * i], "concat_even lo i={i}");
+        assert_eq!(out8[half + i], hi[2 * i], "concat_even hi i={i}");
+    }
+
+    let u32_len = U32Vec::<D>::LEN;
+    let raw_u8: Vec<u8> = (0..u32_len).map(|i| (i * 17 + 5) as u8).collect();
+    let v32 = U32Vec::load_from_u8(d, &raw_u8);
+    let mut out32 = vec![0u32; u32_len];
+    v32.store(&mut out32);
+    for i in 0..u32_len {
+        assert_eq!(out32[i], raw_u8[i] as u32, "load_from_u8 i={i}");
+    }
+
+    let full = if u32_len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << u32_len) - 1
+    };
+    let mut patterns = vec![0u64, full, 0xAAAA & full, 0x5555 & full, 0xA55A & full];
+    for bit in 0..u32_len {
+        patterns.push(1u64 << bit);
+        patterns.push(!(1u64 << bit) & full);
+    }
+    let src32_arr: Vec<u32> = (0..u32_len).map(|i| 0x0102_0300u32 + i as u32).collect();
+    let src32 = U32Vec::load(d, &src32_arr);
+    for pat in patterns {
+        let mask = crate::Mask32::<D>::from_bitmask(d, pat);
+        src32.expand_zero(mask).store(&mut out32);
+        let mut k = 0usize;
+        for (i, &got) in out32.iter().enumerate() {
+            let exp = if ((pat >> i) & 1) != 0 {
+                let v = src32_arr[k];
+                k += 1;
+                v
+            } else {
+                0
+            };
+            assert_eq!(got, exp, "u32 expand_zero pat={pat:#x} i={i}");
+        }
+    }
+}
+
+#[simd_test]
+fn test_u8_load_low64_zero_and_two_tables_lookup_128<D: SimdDescriptor>(d: D) {
+    let b_len = U8Vec::<D>::LEN;
+    let patterns = [
+        [0u8; 8],
+        [0xFFu8; 8],
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        [0x80, 0x7F, 0x00, 0x55, 0xAA, 0x13, 0x37, 0x99],
+    ];
+    let mut out8 = vec![0xCCu8; b_len];
+    for pat in patterns {
+        U8Vec::load_low64_zero(d, &pat).store(&mut out8);
+        assert_eq!(&out8[..8], &pat, "load_low64_zero low 8 mismatch");
+        assert!(
+            out8[8..].iter().all(|&x| x == 0),
+            "load_low64_zero upper bytes not zeroed: {:?}",
+            &out8[8..]
+        );
+    }
+
+    let d128 = d.maybe_downgrade_128bit();
+    let a: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(3));
+    let b: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(101));
+    let va = U8Vec::load_dup128_array(d128, &a);
+    let vb = U8Vec::load_dup128_array(d128, &b);
+    let mut got16 = [0u8; 16];
+
+    // All 16 shift patterns from `offset in 16..32` plus boundary indices (`0, 15, 16, 31`).
+    for off in 16..32 {
+        let idx: [u8; 16] = core::array::from_fn(|j| (32 - off + j) as u8);
+        let vi = U8Vec::load_dup128_array(d128, &idx);
+        U8Vec::two_tables_lookup_128_in_range(d, va, vb, vi).store(&mut got16);
+        for j in 0..16 {
+            let s = idx[j] as usize;
+            let exp = if s < 16 { a[s] } else { b[s - 16] };
+            assert_eq!(got16[j], exp, "two_tables_lookup_128 off={off} j={j}");
+        }
+    }
+    let boundary_idx: [u8; 16] = [0, 15, 16, 31, 31, 16, 15, 0, 1, 14, 17, 30, 8, 24, 7, 23];
+    U8Vec::two_tables_lookup_128_in_range(d, va, vb, U8Vec::load_dup128_array(d128, &boundary_idx))
+        .store(&mut got16);
+    for j in 0..16 {
+        let s = boundary_idx[j] as usize;
+        let exp = if s < 16 { a[s] } else { b[s - 16] };
+        assert_eq!(got16[j], exp, "two_tables_lookup_128 boundary j={j}");
+    }
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let mut idx = [0u8; 16];
+        for x in &mut idx {
+            *x = u.arbitrary::<u8>()? & 31;
+        }
+        let vi = U8Vec::load_dup128_array(d128, &idx);
+        U8Vec::two_tables_lookup_128_in_range(d, va, vb, vi).store(&mut got16);
+        for j in 0..16 {
+            let s = idx[j] as usize;
+            let exp = if s < 16 { a[s] } else { b[s - 16] };
+            assert_eq!(got16[j], exp);
+        }
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_popcount_bytes<D: SimdDescriptor>(d: D) {
+    let mut lengths: Vec<usize> = (0..=520).collect();
+    lengths.extend_from_slice(&[959, 960, 961, 1024, 1500, 1919, 1920, 1921, 3840]);
+    for &len in &lengths {
+        for offset in 0..8 {
+            if offset > 0 && len > 520 {
+                continue;
+            }
+            let mut buf = vec![0xA5u8; len + offset + 8];
+            for (i, slot) in buf[offset..offset + len].iter_mut().enumerate() {
+                *slot = ((i.wrapping_mul(37) ^ (i >> 3) ^ offset.wrapping_mul(13)) & 0xFF) as u8;
+            }
+            let data = &buf[offset..offset + len];
+            let expected: usize = data.iter().map(|b| b.count_ones() as usize).sum();
+            assert_eq!(
+                d.popcount_bytes(data),
+                expected,
+                "popcount_bytes len={len} offset={offset}"
+            );
+        }
+    }
+    for len in 0..=64 {
+        let zeros = vec![0u8; len];
+        assert_eq!(
+            d.popcount_bytes(&zeros),
+            0,
+            "popcount_bytes zeros len={len}"
+        );
+        let ones = vec![0xFFu8; len];
+        assert_eq!(
+            d.popcount_bytes(&ones),
+            len * 8,
+            "popcount_bytes ones len={len}"
+        );
+    }
+    let all_ones = vec![0xFFu8; 33 * 1024 + 17];
+    assert_eq!(d.popcount_bytes(&all_ones), all_ones.len() * 8);
+}
+
+#[simd_test]
+fn test_u8_partition_store<D: SimdDescriptor>(d: D) {
+    let len = U8Vec::<D>::LEN;
+    let src: Vec<u8> = (0..len).map(|i| (i * 11 + 3) as u8).collect();
+    let v = U8Vec::load(d, &src);
+
+    let full_bits = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    };
+    let mut patterns = vec![
+        0u64,
+        full_bits,
+        1u64,
+        1u64 << (len - 1),
+        0x5555_5555_5555_5555u64 & full_bits,
+        0xAAAA_AAAA_AAAA_AAAAu64 & full_bits,
+        0x00FF_0F0F_F00F_1234u64 & full_bits,
+    ];
+    for step in 0..len {
+        patterns.push(1u64 << step);
+    }
+
+    for &pat in &patterns {
+        let mask = crate::Mask8::<D>::from_bitmask(d, pat);
+        let exp_l: Vec<u8> = src
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| if ((pat >> i) & 1) != 0 { Some(b) } else { None })
+            .collect();
+        let exp_r: Vec<u8> = src
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &b)| if ((pat >> i) & 1) == 0 { Some(b) } else { None })
+            .collect();
+
+        let mut exact_l = vec![0xCCu8; exp_l.len()];
+        let mut exact_r = vec![0xDDu8; exp_r.len()];
+        let (nl, nr) = v.partition_store(mask, &mut exact_l, &mut exact_r);
+        assert_eq!((nl, nr), (exp_l.len(), exp_r.len()));
+        assert_eq!(exact_l, exp_l);
+        assert_eq!(exact_r, exp_r);
+
+        let mut slack_l = vec![0xAAu8; len + 16];
+        let mut slack_r = vec![0x55u8; len + 16];
+        let (nl_s, nr_s) = v.partition_store(mask, &mut slack_l, &mut slack_r);
+        assert_eq!((nl_s, nr_s), (exp_l.len(), exp_r.len()));
+        assert_eq!(&slack_l[..nl_s], exp_l.as_slice());
+        assert_eq!(&slack_r[..nr_s], exp_r.as_slice());
+    }
+}
+
+#[simd_test]
+fn test_mask8_to_bitmask_x4<D: SimdDescriptor>(d: D) {
+    let d128 = d.maybe_downgrade_128bit();
+    let pats: [u64; 4] = [0xA55A, 0x00FF, 0xF00F, 0x1234];
+    let m0 = crate::Mask8::from_bitmask(d128, pats[0]);
+    let m1 = crate::Mask8::from_bitmask(d128, pats[1]);
+    let m2 = crate::Mask8::from_bitmask(d128, pats[2]);
+    let m3 = crate::Mask8::from_bitmask(d128, pats[3]);
+    let expected = pats[0] | (pats[1] << 16) | (pats[2] << 32) | (pats[3] << 48);
+    assert_eq!(crate::Mask8::to_bitmask_x4(m0, m1, m2, m3), expected);
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let p0 = u.arbitrary::<u16>()? as u64;
+        let p1 = u.arbitrary::<u16>()? as u64;
+        let p2 = u.arbitrary::<u16>()? as u64;
+        let p3 = u.arbitrary::<u16>()? as u64;
+        let got = crate::Mask8::to_bitmask_x4(
+            crate::Mask8::from_bitmask(d128, p0),
+            crate::Mask8::from_bitmask(d128, p1),
+            crate::Mask8::from_bitmask(d128, p2),
+            crate::Mask8::from_bitmask(d128, p3),
+        );
+        assert_eq!(got, p0 | (p1 << 16) | (p2 << 32) | (p3 << 48));
+        Ok(())
+    });
+}
+
+#[simd_test]
+fn test_compare_le_edges<D: SimdDescriptor>(d: D) {
+    fn check_slice<
+        T: crate::ComparableElement + PartialOrd + Copy + std::fmt::Debug,
+        D: SimdDescriptor,
+    >(
+        d: D,
+        vals_a: &[T],
+        vals_b: &[T],
+    ) {
+        let n = SimdVec::<T, D>::LEN;
+        let a_buf: Vec<T> = (0..n).map(|i| vals_a[i % vals_a.len()]).collect();
+        let b_buf: Vec<T> = (0..n).map(|i| vals_b[i % vals_b.len()]).collect();
+        let got = SimdVec::load(d, &a_buf)
+            .le(SimdVec::load(d, &b_buf))
+            .to_bitmask();
+        let mut exp = 0u64;
+        for i in 0..n {
+            if a_buf[i] <= b_buf[i] {
+                exp |= 1u64 << i;
+            }
+        }
+        assert_eq!(got, exp, "le mismatch for {}", std::any::type_name::<T>());
+    }
+
+    check_slice(
+        d,
+        &[0u8, 1, 127, 128, 254, 255, 128, 0],
+        &[0u8, 0, 128, 127, 255, 254, 128, 255],
+    );
+    check_slice(
+        d,
+        &[i8::MIN, -1, 0, 1, i8::MAX, -127, 10],
+        &[i8::MIN, 0, -1, 1, i8::MAX - 1, i8::MIN, 10],
+    );
+    check_slice(
+        d,
+        &[0u16, 1, 0x7FFF, 0x8000, u16::MAX],
+        &[0u16, 0, 0x8000, 0x7FFF, u16::MAX],
+    );
+    check_slice(
+        d,
+        &[i16::MIN, -1, 0, 1, i16::MAX],
+        &[i16::MIN, 0, -1, 1, i16::MAX - 1],
+    );
+    check_slice(
+        d,
+        &[0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX],
+        &[0u32, 0, 0x8000_0000, 0x7FFF_FFFF, u32::MAX],
+    );
+    check_slice(
+        d,
+        &[i32::MIN, -1, 0, 1, i32::MAX],
+        &[i32::MIN, 0, -1, 1, i32::MAX - 1],
+    );
+    check_slice(
+        d,
+        &[0u64, 1, i64::MAX as u64, 1u64 << 63, u64::MAX],
+        &[0u64, 0, 1u64 << 63, i64::MAX as u64, u64::MAX],
+    );
+    check_slice(
+        d,
+        &[i64::MIN, -1, 0, 1, i64::MAX],
+        &[i64::MIN, 0, -1, 1, i64::MAX - 1],
+    );
+    check_slice(
+        d,
+        &[
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.0,
+            f32::INFINITY,
+            f32::NAN,
+            2.0,
+            1.0,
+        ],
+        &[
+            f32::NEG_INFINITY,
+            0.0,
+            -1.0,
+            1.0,
+            f32::NAN,
+            f32::NAN,
+            1.0,
+            f32::INFINITY,
+        ],
+    );
+    check_slice(
+        d,
+        &[f64::NEG_INFINITY, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN],
+        &[f64::NEG_INFINITY, 0.0, -1.0, f64::NAN, f64::NAN, 0.0],
+    );
+}
+
+#[simd_test]
+fn test_u8_broadcast_128<D: SimdDescriptor>(d: D) {
+    let d128 = d.maybe_downgrade_128bit();
+    let src: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(19).wrapping_add(7));
+    let v128 = U8Vec::load(d128, &src);
+    let mut out = vec![0u8; D::BYTES];
+    U8Vec::broadcast_128(d, v128).store(&mut out);
+    for (i, &got) in out.iter().enumerate() {
+        assert_eq!(got, src[i % 16], "broadcast_128 byte {i}");
+    }
+}
+
+#[simd_test]
+fn test_u32_msb_to_bitmask<D: SimdDescriptor>(d: D) {
+    let len = U32Vec::<D>::LEN;
+    let base: Vec<u32> = (0..len)
+        .map(|i| match i % 4 {
+            0 => 0,
+            1 => 0x8000_0000,
+            2 => 0x7FFF_FFFF,
+            _ => 0x8000_0001 | ((i as u32) << 4),
+        })
+        .collect();
+    let got = U32Vec::load(d, &base).msb_to_bitmask();
+    let mut exp = 0u64;
+    for (i, &v) in base.iter().enumerate() {
+        if (v >> 31) != 0 {
+            exp |= 1u64 << i;
+        }
+    }
+    assert_eq!(got, exp);
+
+    #[cfg(not(miri))]
+    arbtest::arbtest(|u| {
+        let mut vals = vec![0u32; len];
+        let mut expected = 0u64;
+        for (i, slot) in vals.iter_mut().enumerate() {
+            let v = u.arbitrary::<u32>()?;
+            *slot = v;
+            if (v >> 31) != 0 {
+                expected |= 1u64 << i;
+            }
+        }
+        assert_eq!(U32Vec::load(d, &vals).msb_to_bitmask(), expected);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_avx512_tier_split_and_default_dispatch() {
+    #[crate::simd_dispatch(dispatch_default_info)]
+    fn default_info_impl<D: SimdDescriptor>(_d: D) -> (usize, bool, bool) {
+        (D::BYTES, D::IS_EMULATED, D::HAS_FAST_BYTE_EXPAND_COMPRESS)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn shared_512<const ICL: bool>(_d: crate::Avx512<ICL>, x: u32) -> (u32, bool) {
+        (x + 512, ICL)
+    }
+
+    #[simd_specialize(
+        Avx512IclDescriptor => shared_512,
+        Avx512Descriptor => shared_512,
+    )]
+    fn dispatch_shared_512<D: SimdDescriptor>(_d: D, x: u32) -> (u32, bool) {
+        (x, false)
+    }
+
+    assert_eq!(
+        dispatch_shared_512(Emu128Descriptor::new().unwrap(), 7),
+        (7, false)
+    );
+
+    let info = dispatch_default_info();
+    #[cfg(target_arch = "x86_64")]
+    {
+        const {
+            assert!(crate::Avx512IclDescriptor::BYTES == 64);
+            assert!(crate::Avx512Descriptor::BYTES == 64);
+            assert!(crate::Avx512IclDescriptor::HAS_FAST_BYTE_EXPAND_COMPRESS);
+            assert!(!crate::Avx512Descriptor::HAS_FAST_BYTE_EXPAND_COMPRESS);
+        }
+        assert_ne!(
+            std::any::TypeId::of::<crate::Avx512Descriptor>(),
+            std::any::TypeId::of::<crate::Avx512IclDescriptor>()
+        );
+        #[cfg(feature = "all-simd")]
+        const {
+            assert!(cfg!(feature = "avx512icl"));
+        }
+        if let Some(d) = crate::Avx512Descriptor::new() {
+            assert_eq!(format!("{d:?}"), "Avx512Descriptor");
+            assert_eq!(dispatch_shared_512(d, 7), (519, false));
+        }
+        if let Some(icl) = crate::Avx512IclDescriptor::new() {
+            assert_eq!(format!("{icl:?}"), "Avx512IclDescriptor");
+            assert!(crate::Avx512Descriptor::new().is_some());
+            let _: crate::Avx512Descriptor = icl.as_avx512();
+            let _: crate::AvxDescriptor = icl.as_avx();
+            assert_eq!(dispatch_shared_512(icl, 7), (519, true));
+        }
+        let expected = if cfg!(feature = "avx512icl") && crate::Avx512IclDescriptor::new().is_some()
+        {
+            (64, false, true)
+        } else if cfg!(feature = "avx512") && crate::Avx512Descriptor::new().is_some() {
+            (64, false, false)
+        } else if cfg!(feature = "avx") && crate::AvxDescriptor::new().is_some() {
+            (32, false, false)
+        } else if cfg!(feature = "sse42") && crate::Sse42Descriptor::new().is_some() {
+            (16, false, false)
+        } else {
+            (16, true, false)
+        };
+        assert_eq!(info, expected);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = info;
 }

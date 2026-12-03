@@ -216,9 +216,12 @@ pub trait SimdDescriptor:
     const BYTES: usize;
     /// True when operations run via portable scalar emulation rather than hardware SIMD.
     const IS_EMULATED: bool;
+    /// True when byte `expand_*` / `compress_store` / `partition_store` have native hardware
+    /// instructions (e.g. AVX-512 VBMI2), rather than multi-instruction LUT fallbacks.
+    const HAS_FAST_BYTE_EXPAND_COMPRESS: bool;
 
     /// Descriptor of at most 256 bits compatible with `Self`.
-    type Descriptor256: SimdDescriptor<Descriptor256 = Self::Descriptor256>;
+    type Descriptor256: SimdDescriptor<Descriptor256 = Self::Descriptor256, Descriptor128 = Self::Descriptor128>;
     /// Descriptor of 128 bits compatible with `Self`.
     type Descriptor128: SimdDescriptor128<Descriptor128 = Self::Descriptor128>;
 
@@ -250,6 +253,12 @@ pub trait SimdDescriptor:
     #[inline(always)]
     fn prefetch_et0<T: ?Sized>(self, r: &T) {
         let _ = r;
+    }
+
+    /// Counts the total number of `1` bits across all bytes in `slice`.
+    #[inline(always)]
+    fn popcount_bytes(self, slice: &[u8]) -> usize {
+        self.bytes_popcount(slice)
     }
 
     #[doc(hidden)]
@@ -488,6 +497,48 @@ pub struct SimdMask<W: MaskWidth, D: SimdDescriptor>(pub(crate) W::Raw<D>, pub(c
 /// Prepared 8-entry BF16 lookup table for fast approximate lookups.
 #[derive(Clone, Copy, Debug)]
 pub struct Bf16Table8<D: SimdDescriptor>(pub(crate) D::RawBf16Table8, pub(crate) D);
+
+/// Prepared 64-entry byte lookup table.
+#[derive(Clone, Copy, Debug)]
+pub struct U8Table64<D: SimdDescriptor>(pub(crate) D::RawU8Table64, pub(crate) D);
+
+impl<D: SimdDescriptor> U8Table64<D> {
+    /// Looks up entries for `indices` guaranteed `< 64`; results for `>= 64` are unspecified.
+    #[inline(always)]
+    pub fn lookup_in_range(self, indices: U8Vec<D>) -> U8Vec<D> {
+        SimdVec(
+            self.1.u8_table_lookup_64_in_range(self.0, indices.0),
+            self.1,
+        )
+    }
+
+    /// Looks up entries indexed by `indices & 0x3F`.
+    #[inline(always)]
+    pub fn lookup(self, indices: U8Vec<D>) -> U8Vec<D> {
+        self.lookup_in_range(indices & U8Vec::splat(self.1, 0x3F))
+    }
+}
+
+/// Prepared 128-entry byte lookup table.
+#[derive(Clone, Copy, Debug)]
+pub struct U8Table128<D: SimdDescriptor>(pub(crate) D::RawU8Table128, pub(crate) D);
+
+impl<D: SimdDescriptor> U8Table128<D> {
+    /// Looks up entries for `indices` guaranteed `< 128`; results for `>= 128` are unspecified.
+    #[inline(always)]
+    pub fn lookup_in_range(self, indices: U8Vec<D>) -> U8Vec<D> {
+        SimdVec(
+            self.1.u8_table_lookup_128_in_range(self.0, indices.0),
+            self.1,
+        )
+    }
+
+    /// Looks up entries indexed by `indices & 0x7F`.
+    #[inline(always)]
+    pub fn lookup(self, indices: U8Vec<D>) -> U8Vec<D> {
+        self.lookup_in_range(indices & U8Vec::splat(self.1, 0x7F))
+    }
+}
 
 pub type SimdVecArray<T, D> = <T as sealed::Element>::Array<D>;
 pub type SimdBlock128<T> = <T as sealed::Element>::Block128;
@@ -830,6 +881,33 @@ impl<W: MaskWidth, D: SimdDescriptor> SimdMask<W, D> {
     {
         W::mask_to_bitmask_4(self.1, self.0, b.0, c.0, d.0)
     }
+
+    /// Builds a mask from the low `Self::LEN` bits of `bits`.
+    #[inline(always)]
+    pub fn from_bitmask(d: D, bits: u64) -> Self {
+        Self(W::mask_from_bitmask(d, bits), d)
+    }
+
+    /// Builds a mask with lanes `0..n.min(Self::LEN)` active and all remaining lanes inactive.
+    #[inline(always)]
+    pub fn first_n(d: D, n: usize) -> Self {
+        let count = n.min(Self::LEN);
+        let bits = if count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        Self::from_bitmask(d, bits)
+    }
+}
+
+impl<D: SimdDescriptor> SimdMask<W8, D> {
+    /// Packs four consecutive 16-lane byte masks (`D::BYTES == 16`) into a single 64-bit bitmask
+    /// (`m0` at bits `0..16`, `m1` at `16..32`, `m2` at `32..48`, `m3` at `48..64`).
+    #[inline(always)]
+    pub fn to_bitmask_x4(m0: Self, m1: Self, m2: Self, m3: Self) -> u64 {
+        m0.1.w8_mask_to_bitmask_x4(m0.0, m1.0, m2.0, m3.0)
+    }
 }
 
 // Generic methods on `SimdVec`.
@@ -908,16 +986,25 @@ impl<T: SimdElement, D: SimdDescriptor> SimdVec<T, D> {
         T::store_array(self.1, self.0, mem);
     }
 
-    /// Loads a 128-bit block from memory and duplicates it across all 128-bit blocks of the vector.
+    /// Loads 16 bytes (one 128-bit lane) of `T` from `mem` and duplicates across every
+    /// 128-bit lane in `Self`. Panics if `mem.len() < 16 / size_of::<T>()`.
     #[inline(always)]
     pub fn load_dup128(d: D, mem: &[T]) -> Self {
         Self(T::load_dup128(d, mem), d)
     }
 
-    /// Loads a 128-bit array block and duplicates it across all 128-bit blocks of the vector.
+    /// Loads a 128-bit block and duplicates it across all 128-bit blocks of the vector.
     #[inline(always)]
     pub fn load_dup128_array(d: D, mem: &SimdBlock128<T>) -> Self {
         Self(T::load_dup128_array(d, mem), d)
+    }
+
+    /// Broadcasts the 128-bit vector `v` into every 128-bit lane of `Self`.
+    #[inline(always)]
+    pub fn broadcast_128(d: D, v: SimdVec<T, D::Descriptor128>) -> Self {
+        let d128 = d.maybe_downgrade_128bit();
+        let out = sealed::BytesBackend::broadcast_128_bytes(d, T::to_raw_bytes(d128, v.0));
+        Self(T::from_raw_bytes(d, out), d)
     }
 
     #[inline(always)]
@@ -1097,6 +1184,32 @@ impl<T: SimdElement, D: SimdDescriptor> SimdVec<T, D> {
             T::to_raw_bytes(d, next.0),
             offset,
         );
+        Self(T::from_raw_bytes(d, out), d)
+    }
+
+    /// Shifts `self` up by `BLOCKS` 128-bit blocks (`BLOCKS * 16` bytes), filling the low
+    /// `BLOCKS` 128-bit blocks with zeros.
+    #[inline(always)]
+    pub fn slide_up_128_blocks<const BLOCKS: usize>(self) -> Self {
+        if BLOCKS == 0 {
+            return self;
+        }
+        let d = self.1;
+        let out =
+            sealed::BytesBackend::slide_up_128_blocks::<BLOCKS>(d, T::to_raw_bytes(d, self.0));
+        Self(T::from_raw_bytes(d, out), d)
+    }
+
+    /// Shifts bytes up by `BYTES` byte positions within each 128-bit lane, filling the low
+    /// `BYTES` bytes of each 128-bit lane with zeros. Does not cross 128-bit lane boundaries.
+    #[inline(always)]
+    pub fn shift_bytes_up_in_128<const BYTES: usize>(self) -> Self {
+        if BYTES == 0 {
+            return self;
+        }
+        let d = self.1;
+        let out =
+            sealed::BytesBackend::shift_bytes_up_in_128::<BYTES>(d, T::to_raw_bytes(d, self.0));
         Self(T::from_raw_bytes(d, out), d)
     }
 }
@@ -1412,7 +1525,75 @@ impl<D: SimdDescriptor> SimdVec<i16, D> {
     }
 }
 
+impl<D: SimdDescriptor> SimdVec<u32, D> {
+    /// Permutes 32-bit lanes within `self` indexed by `indices & (Self::LEN - 1)`.
+    #[inline(always)]
+    pub fn table_lookup_lanes(self, indices: Self) -> Self {
+        Self(self.1.u32_table_lookup_lanes(self.0, indices.0), self.1)
+    }
+
+    /// Permutes 32-bit lanes across `(a, b)` indexed by `indices & (2 * Self::LEN - 1)`.
+    #[inline(always)]
+    pub fn two_tables_lookup_lanes(a: Self, b: Self, indices: Self) -> Self {
+        Self(a.1.u32_two_tables_lookup_lanes(a.0, b.0, indices.0), a.1)
+    }
+
+    /// Loads `Self::LEN` `u8` values from `mem` and zero-extends each into a `u32` lane.
+    /// Panics if `mem.len() < Self::LEN`.
+    #[inline(always)]
+    pub fn load_from_u8(d: D, mem: &[u8]) -> Self {
+        Self(d.u32_load_from_u8(mem), d)
+    }
+
+    /// Expands contiguous `u32` lanes from `self` into lanes where `mask` is true, zero-filling
+    /// cleared lanes.
+    #[inline(always)]
+    pub fn expand_zero(self, mask: Mask32<D>) -> Self {
+        let d = self.descriptor();
+        Self(d.u32_expand_zero(mask.raw(), self.0), d)
+    }
+
+    /// Compresses `u32` lanes where the corresponding bit in `mask_bits` is set into
+    /// contiguous low lanes, zero-filling trailing lanes.
+    #[inline(always)]
+    pub fn compress_zero(self, mask_bits: u64) -> Self {
+        let d = self.descriptor();
+        Self(d.u32_compress_zero(mask_bits, self.0), d)
+    }
+
+    /// Extracts bit 31 (MSB) of each `u32` lane into bits `0..Self::LEN` of a `u64` bitmask,
+    /// with upper bits `Self::LEN..64` guaranteed `0`.
+    #[inline(always)]
+    pub fn msb_to_bitmask(self) -> u64 {
+        self.1.u32_msb_to_bitmask(self.0)
+    }
+}
+
 impl<D: SimdDescriptor> SimdVec<u8, D> {
+    /// Loads two 16-byte arrays into the low 128-bit and second 128-bit lanes of a `>= 256`-bit
+    /// vector (`D::BYTES >= 32`). Upper lanes on `512`-bit descriptors are zeroed.
+    #[inline(always)]
+    pub fn load_2x128_array(d: D, lo: &[u8; 16], hi: &[u8; 16]) -> Self {
+        assert!(D::BYTES >= 32, "load_2x128_array requires D::BYTES >= 32");
+        Self(
+            <u8 as sealed::Element>::from_raw_bytes(
+                d,
+                sealed::BytesBackend::load_2x128_bytes(d, lo, hi),
+            ),
+            d,
+        )
+    }
+
+    /// Loads two 16-byte slices into the low two 128-bit lanes of a `>= 256`-bit vector.
+    #[inline(always)]
+    pub fn load_2x128(d: D, lo: &[u8], hi: &[u8]) -> Self {
+        Self::load_2x128_array(
+            d,
+            lo.first_chunk::<16>().unwrap(),
+            hi.first_chunk::<16>().unwrap(),
+        )
+    }
+
     /// Per-128-bit-lane 16-byte lookup; indices `>= 16` produce `0`.
     #[inline(always)]
     pub fn table_lookup_bytes_or_zero(self, indices: Self) -> Self {
@@ -1429,6 +1610,129 @@ impl<D: SimdDescriptor> SimdVec<u8, D> {
     #[inline(always)]
     pub fn table_lookup_nibbles_hi(self, indices: Self) -> Self {
         Self(self.1.u8_swizzle_128_nibbles_hi(self.0, indices.0), self.1)
+    }
+
+    /// Per-128-bit-lane 16-byte lookup matching hardware `pshufb`:
+    /// `if idx & 0x80 != 0 { 0 } else { self[(lane & !15) + (idx & 0x0F)] }`.
+    #[inline(always)]
+    pub fn table_lookup_bytes_msb0(self, indices: Self) -> Self {
+        Self(self.1.u8_swizzle_128_msb0(self.0, indices.0), self.1)
+    }
+
+    /// Per-128-bit-lane 16-byte lookup where every index must be in `0..16` (selecting within its
+    /// 128-bit lane) or `>= 128` (yielding `0`). Values in `16..128` are unspecified across ISAs
+    /// and trigger a `debug_assert!` under `Emu128Descriptor`.
+    #[inline(always)]
+    pub fn table_lookup_bytes_lt16_or_msb(self, indices: Self) -> Self {
+        Self(self.1.u8_swizzle_128_lt16_or_msb(self.0, indices.0), self.1)
+    }
+
+    /// Compacts even-indexed bytes across `lo` and `hi` into `[lo[0], lo[2], ..., hi[0], hi[2],
+    /// ...]`.
+    #[inline(always)]
+    pub fn concat_even_bytes(lo: Self, hi: Self) -> Self {
+        let d = lo.descriptor();
+        Self(d.u8_concat_even(lo.0, hi.0), d)
+    }
+
+    /// Loads 8 bytes from `mem` into lanes `0..8` and zero-fills all remaining lanes.
+    #[inline(always)]
+    pub fn load_low64_zero(d: D, mem: &[u8; 8]) -> Self {
+        Self(d.u8_load_low64_zero(mem), d)
+    }
+
+    /// Looks up 16 bytes from the 32-byte concatenation `(a, b)` using 128-bit `indices`
+    /// guaranteed `< 32`, dispatching with the full ISA capabilities of `d` (e.g., AVX-512
+    /// VBMI `vpermi2b` on `Avx512IclDescriptor`, `vqtbl2q_u8` on `NeonDescriptor`). Results for
+    /// indices `>= 32` are unspecified and trigger a `debug_assert!` under `Emu128Descriptor`.
+    #[inline(always)]
+    pub fn two_tables_lookup_128_in_range(
+        d: D,
+        a: U8Vec<D::Descriptor128>,
+        b: U8Vec<D::Descriptor128>,
+        indices: U8Vec<D::Descriptor128>,
+    ) -> U8Vec<D::Descriptor128> {
+        SimdVec(
+            d.u8_two_tables_lookup_128_in_range(a.0, b.0, indices.0),
+            d.maybe_downgrade_128bit(),
+        )
+    }
+
+    /// Prepares a 64-byte lookup table.
+    #[inline(always)]
+    pub fn prepare_table_64(d: D, table: &[u8; 64]) -> U8Table64<D> {
+        U8Table64(d.prepare_u8_table_64(table), d)
+    }
+
+    /// Prepares a 128-byte lookup table.
+    #[inline(always)]
+    pub fn prepare_table_128(d: D, table: &[u8; 128]) -> U8Table128<D> {
+        U8Table128(d.prepare_u8_table_128(table), d)
+    }
+
+    /// Expands contiguous source bytes in `self` into lanes where the corresponding
+    /// bit in `mask_bits` is set, writing zero in lanes where the bit is cleared.
+    #[inline(always)]
+    pub fn expand_zero(self, mask_bits: u64) -> Self {
+        let d = self.descriptor();
+        Self(d.u8_expand_zero(mask_bits, self.0), d)
+    }
+
+    /// Expands contiguous source bytes in `self` into lanes where the corresponding
+    /// bit in `mask_bits` is set, keeping lanes from `base` where the bit is cleared.
+    #[inline(always)]
+    pub fn expand_merge(self, base: Self, mask_bits: u64) -> Self {
+        let d = self.descriptor();
+        Self(d.u8_expand_merge(base.0, mask_bits, self.0), d)
+    }
+
+    /// Loads and expands contiguous bytes from `mem` into lanes where `mask_bits` is set,
+    /// writing zero in cleared lanes. Requires `mem.len() >= D::BYTES`.
+    #[inline(always)]
+    pub fn load_expand_zero(d: D, mask_bits: u64, mem: &[u8]) -> Self {
+        Self(d.u8_load_expand_zero(mask_bits, mem), d)
+    }
+
+    /// Loads and expands contiguous bytes from `mem` into lanes where `mask_bits` is set,
+    /// keeping lanes from `base` where cleared. Requires `mem.len() >= D::BYTES`.
+    #[inline(always)]
+    pub fn load_expand_merge(d: D, base: Self, mask_bits: u64, mem: &[u8]) -> Self {
+        Self(d.u8_load_expand_merge(base.0, mask_bits, mem), d)
+    }
+
+    /// Compresses lanes where the corresponding bit in `mask_bits` is set into
+    /// contiguous low lanes, zero-filling trailing lanes.
+    #[inline(always)]
+    pub fn compress_zero(self, mask_bits: u64) -> Self {
+        let d = self.descriptor();
+        Self(d.u8_compress_zero(mask_bits, self.0), d)
+    }
+
+    /// Compacts active byte lanes (where `mask` is true) contiguously into `dest`,
+    /// returning the number of active bytes written. Panics if `dest.len()` is smaller
+    /// than the number of active lanes.
+    #[inline(always)]
+    pub fn compress_store(self, mask: Mask8<D>, dest: &mut [u8]) -> usize {
+        self.1.u8_compress_store(self.0, mask.raw(), dest)
+    }
+
+    /// Compacts active lanes (where `mask` is true) contiguously into `left` and inactive lanes
+    /// (where `mask` is false) contiguously into `right`, returning `(n_left, n_right)`.
+    /// Panics if `left.len() < n_left` or `right.len() < n_right`.
+    #[inline(always)]
+    pub fn partition_store(
+        self,
+        mask: Mask8<D>,
+        left: &mut [u8],
+        right: &mut [u8],
+    ) -> (usize, usize) {
+        self.1.u8_partition_store(self.0, mask.raw(), left, right)
+    }
+
+    /// Sums all `u8` lanes into an exact `u64` without 8-bit wrap-around.
+    #[inline(always)]
+    pub fn sum_to_u64(self) -> u64 {
+        self.1.u8_sum_to_u64(self.0)
     }
 }
 

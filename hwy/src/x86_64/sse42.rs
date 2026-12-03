@@ -15,12 +15,22 @@ use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,
     F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,
     IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,
-    SatBackend, SignedBackend, U8ExtraBackend,
+    SatBackend, SignedBackend, U8ExtraBackend, U32ExtraBackend,
 };
 use crate::{W8, W16, W32, W64, generic_ops};
 
 impl BytesBackend for Sse42Descriptor {
     type RawBytes = __m128i;
+    #[inline(always)]
+    fn load_dup128_bytes(self, mem: &[u8; 16]) -> __m128i {
+        sse42_call!(self, |mem: &[u8; 16]| -> __m128i {
+            arch_ops::_mm_loadu_si128_u8(mem)
+        })
+    }
+    #[inline(always)]
+    fn broadcast_128_bytes(self, v: __m128i) -> __m128i {
+        v
+    }
     #[inline(always)]
     fn combine_shift_right_bytes(self, lo: __m128i, hi: __m128i, offset: usize) -> __m128i {
         match offset {
@@ -72,10 +82,42 @@ impl BytesBackend for Sse42Descriptor {
             _ => unreachable!(),
         }
     }
+    #[inline(always)]
+    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: __m128i) -> __m128i {
+        if BLOCKS == 0 {
+            a
+        } else {
+            sse42_call!(self, || -> __m128i { _mm_setzero_si128() })
+        }
+    }
+    #[inline(always)]
+    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: __m128i) -> __m128i {
+        match BYTES {
+            0 => a,
+            1 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<1>(a) }),
+            2 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<2>(a) }),
+            3 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<3>(a) }),
+            4 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<4>(a) }),
+            5 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<5>(a) }),
+            6 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<6>(a) }),
+            7 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<7>(a) }),
+            8 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<8>(a) }),
+            9 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<9>(a) }),
+            10 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<10>(a) }),
+            11 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<11>(a) }),
+            12 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<12>(a) }),
+            13 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<13>(a) }),
+            14 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<14>(a) }),
+            15 => sse42_call!(self, |a: __m128i| -> __m128i { _mm_slli_si128::<15>(a) }),
+            _ => sse42_call!(self, || -> __m128i { _mm_setzero_si128() }),
+        }
+    }
 }
 
 impl DescriptorSealed for Sse42Descriptor {
     type RawBf16Table8 = __m128i;
+    type RawU8Table64 = [__m128i; 4];
+    type RawU8Table128 = ([__m128i; 4], [__m128i; 4]);
 
     #[inline(always)]
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> __m128i {
@@ -90,6 +132,46 @@ impl DescriptorSealed for Sse42Descriptor {
             crate::SimdVec(indices, self),
         )
         .0
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> [__m128i; 4] {
+        generic_ops::prepare_u8_table_64_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_64_in_range(self, table: [__m128i; 4], indices: __m128i) -> __m128i {
+        generic_ops::u8_table_lookup_64_xor_in_range(self, table, indices)
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> ([__m128i; 4], [__m128i; 4]) {
+        generic_ops::prepare_u8_table_128_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_128_in_range(
+        self,
+        table: ([__m128i; 4], [__m128i; 4]),
+        indices: __m128i,
+    ) -> __m128i {
+        generic_ops::u8_table_lookup_128_xor_in_range(self, table, indices)
+    }
+    #[inline(always)]
+    fn bytes_popcount(self, slice: &[u8]) -> usize {
+        if slice.len() < 64 {
+            generic_ops::popcount_bytes_lt64(slice)
+        } else {
+            sse42_call!(self, |slice: &[u8]| -> usize {
+                arch_ops::popcount_bytes_popcnt(slice)
+            })
+        }
+    }
+    #[inline(always)]
+    fn u32_msb_to_bitmask(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            _mm_movemask_ps(_mm_castsi128_ps(a)) as u32 as u64
+        })
     }
 }
 
@@ -176,6 +258,10 @@ impl MaskBackend<W8> for Sse42Descriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m128i {
+        generic_ops::mask_from_bitmask_w8(self, bits)
+    }
 }
 
 impl MaskBackend<W16> for Sse42Descriptor {
@@ -261,6 +347,10 @@ impl MaskBackend<W16> for Sse42Descriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m128i {
+        generic_ops::mask_from_bitmask_w16(self, bits)
+    }
 }
 
 impl MaskBackend<W32> for Sse42Descriptor {
@@ -337,6 +427,10 @@ impl MaskBackend<W32> for Sse42Descriptor {
                 (31 - inv.leading_zeros()) as usize
             }
         })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m128 {
+        generic_ops::mask_from_bitmask_w32(self, bits)
     }
 }
 
@@ -420,6 +514,10 @@ impl MaskBackend<W64> for Sse42Descriptor {
                 (31 - inv.leading_zeros()) as usize
             }
         })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m128d {
+        generic_ops::mask_from_bitmask_w64(self, bits)
     }
 }
 
@@ -3375,6 +3473,137 @@ impl U8ExtraBackend for Sse42Descriptor {
             _mm_shuffle_epi8(
                 a,
                 _mm_and_si128(_mm_srli_epi16::<4>(indices), _mm_set1_epi8(0x0F)),
+            )
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_msb0(self, a: __m128i, indices: __m128i) -> __m128i {
+        sse42_call!(self, |a: __m128i, indices: __m128i| -> __m128i {
+            _mm_shuffle_epi8(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_lt16_or_msb(self, a: __m128i, indices: __m128i) -> __m128i {
+        sse42_call!(self, |a: __m128i, indices: __m128i| -> __m128i {
+            _mm_shuffle_epi8(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_concat_even(self, lo: __m128i, hi: __m128i) -> __m128i {
+        sse42_call!(self, |lo: __m128i, hi: __m128i| -> __m128i {
+            let m = _mm_set1_epi16(0x00FF);
+            _mm_packus_epi16(_mm_and_si128(lo, m), _mm_and_si128(hi, m))
+        })
+    }
+    #[inline(always)]
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> __m128i {
+        sse42_call!(self, |mem: &[u8; 8]| -> __m128i {
+            arch_ops::_mm_loadu_si64_u8(mem)
+        })
+    }
+    #[inline(always)]
+    fn u8_two_tables_lookup_128_in_range(
+        self,
+        a: __m128i,
+        b: __m128i,
+        indices: __m128i,
+    ) -> __m128i {
+        sse42_call!(self, |a: __m128i,
+                           b: __m128i,
+                           indices: __m128i|
+         -> __m128i {
+            let lo = _mm_shuffle_epi8(a, indices);
+            let hi = _mm_shuffle_epi8(b, indices);
+            _mm_blendv_epi8(lo, hi, _mm_slli_epi16::<3>(indices))
+        })
+    }
+    #[inline(always)]
+    fn u8_partition_store(
+        self,
+        v: __m128i,
+        mask: __m128i,
+        left: &mut [u8],
+        right: &mut [u8],
+    ) -> (usize, usize) {
+        if let (Some(left), Some(right)) =
+            (left.first_chunk_mut::<16>(), right.first_chunk_mut::<16>())
+        {
+            sse42_call!(self, |v: __m128i,
+                               mask: __m128i,
+                               left: &mut [u8; 16],
+                               right: &mut [u8; 16]|
+             -> (usize, usize) {
+                arch_ops::u8_partition_store_sse42(v, mask, left, right)
+            })
+        } else {
+            generic_ops::u8_partition_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                left,
+                right,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_compress_store(self, v: __m128i, mask: __m128i, dest: &mut [u8]) -> usize {
+        if let Some(dest) = dest.first_chunk_mut::<16>() {
+            sse42_call!(self, |v: __m128i,
+                               mask: __m128i,
+                               dest: &mut [u8; 16]|
+             -> usize {
+                arch_ops::u8_compress_store_sse42(v, mask, dest)
+            })
+        } else {
+            generic_ops::u8_compress_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                dest,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_sum_to_u64(self, a: __m128i) -> u64 {
+        sse42_call!(self, |a: __m128i| -> u64 {
+            let s = _mm_sad_epu8(a, _mm_setzero_si128());
+            (_mm_cvtsi128_si64(s) as u64).wrapping_add(_mm_extract_epi64::<1>(s) as u64)
+        })
+    }
+}
+
+impl U32ExtraBackend for Sse42Descriptor {
+    #[inline(always)]
+    fn u32_table_lookup_lanes(self, a: __m128i, indices: __m128i) -> __m128i {
+        generic_ops::u32_table_lookup_lanes_128(
+            self,
+            crate::SimdVec(a, self),
+            crate::SimdVec(indices, self),
+        )
+        .0
+    }
+    #[inline(always)]
+    fn u32_two_tables_lookup_lanes(self, a: __m128i, b: __m128i, indices: __m128i) -> __m128i {
+        generic_ops::u32_two_tables_lookup_lanes_128(
+            self,
+            crate::SimdVec(a, self),
+            crate::SimdVec(b, self),
+            crate::SimdVec(indices, self),
+        )
+        .0
+    }
+    #[inline(always)]
+    fn u32_load_from_u8(self, mem: &[u8]) -> __m128i {
+        sse42_call!(self, |mem: &[u8]| -> __m128i {
+            _mm_cvtepu8_epi32(arch_ops::_mm_loadu_si32_u8(mem.first_chunk().unwrap()))
+        })
+    }
+    #[inline(always)]
+    fn u32_compress_zero(self, mask_bits: u64, src: __m128i) -> __m128i {
+        sse42_call!(self, |mask_bits: u64, src: __m128i| -> __m128i {
+            _mm_shuffle_epi8(
+                src,
+                arch_ops::_mm_loadu_si128_u8(
+                    &generic_ops::COMPRESS_U32_4[(mask_bits & 0xF) as usize],
+                ),
             )
         })
     }

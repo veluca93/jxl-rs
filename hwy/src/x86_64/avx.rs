@@ -15,12 +15,22 @@ use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,
     F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,
     IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,
-    SatBackend, SignedBackend, U8ExtraBackend,
+    SatBackend, SignedBackend, U8ExtraBackend, U32ExtraBackend,
 };
 use crate::{W8, W16, W32, W64, generic_ops};
 
 impl BytesBackend for AvxDescriptor {
     type RawBytes = __m256i;
+    #[inline(always)]
+    fn load_dup128_bytes(self, mem: &[u8; 16]) -> __m256i {
+        avx_call!(self, |mem: &[u8; 16]| -> __m256i {
+            _mm256_broadcastsi128_si256(arch_ops::_mm_loadu_si128_u8(mem))
+        })
+    }
+    #[inline(always)]
+    fn broadcast_128_bytes(self, v: __m128i) -> __m256i {
+        avx_call!(self, |v: __m128i| -> __m256i { _mm256_set_m128i(v, v) })
+    }
     #[inline(always)]
     fn combine_shift_right_bytes(self, lo: __m256i, hi: __m256i, offset: usize) -> __m256i {
         let mid = avx_call!(self, |lo: __m256i, hi: __m256i| -> __m256i {
@@ -84,6 +94,74 @@ impl BytesBackend for AvxDescriptor {
         }
     }
     #[inline(always)]
+    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: __m256i) -> __m256i {
+        match BLOCKS {
+            0 => a,
+            1 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_permute2x128_si256::<0x08>(a, a)
+            }),
+            _ => avx_call!(self, || -> __m256i { _mm256_setzero_si256() }),
+        }
+    }
+    #[inline(always)]
+    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: __m256i) -> __m256i {
+        match BYTES {
+            0 => a,
+            1 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<1>(a)
+            }),
+            2 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<2>(a)
+            }),
+            3 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<3>(a)
+            }),
+            4 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<4>(a)
+            }),
+            5 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<5>(a)
+            }),
+            6 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<6>(a)
+            }),
+            7 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<7>(a)
+            }),
+            8 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<8>(a)
+            }),
+            9 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<9>(a)
+            }),
+            10 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<10>(a)
+            }),
+            11 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<11>(a)
+            }),
+            12 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<12>(a)
+            }),
+            13 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<13>(a)
+            }),
+            14 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<14>(a)
+            }),
+            15 => avx_call!(self, |a: __m256i| -> __m256i {
+                _mm256_bslli_epi128::<15>(a)
+            }),
+            _ => avx_call!(self, || -> __m256i { _mm256_setzero_si256() }),
+        }
+    }
+    #[inline(always)]
+    fn load_2x128_bytes(self, lo: &[u8; 16], hi: &[u8; 16]) -> __m256i {
+        avx_call!(self, |lo: &[u8; 16], hi: &[u8; 16]| -> __m256i {
+            arch_ops::_mm256_loadu2_m128i_u8(lo, hi)
+        })
+    }
+    #[inline(always)]
     fn interleave_128_halves(self, a: __m256i, b: __m256i) -> (__m256i, __m256i) {
         avx_call!(self, |a: __m256i, b: __m256i| -> (__m256i, __m256i) {
             (
@@ -96,6 +174,8 @@ impl BytesBackend for AvxDescriptor {
 
 impl DescriptorSealed for AvxDescriptor {
     type RawBf16Table8 = __m256;
+    type RawU8Table64 = [__m256i; 4];
+    type RawU8Table128 = ([__m256i; 4], [__m256i; 4]);
 
     #[inline(always)]
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> __m256 {
@@ -108,6 +188,40 @@ impl DescriptorSealed for AvxDescriptor {
     fn table_lookup_bf16_8(self, table: __m256, indices: __m256i) -> __m256 {
         avx_call!(self, |table: __m256, indices: __m256i| -> __m256 {
             _mm256_permutevar8x32_ps(table, indices)
+        })
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> [__m256i; 4] {
+        generic_ops::prepare_u8_table_64_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_64_in_range(self, table: [__m256i; 4], indices: __m256i) -> __m256i {
+        generic_ops::u8_table_lookup_64_xor_in_range(self, table, indices)
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> ([__m256i; 4], [__m256i; 4]) {
+        generic_ops::prepare_u8_table_128_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_128_in_range(
+        self,
+        table: ([__m256i; 4], [__m256i; 4]),
+        indices: __m256i,
+    ) -> __m256i {
+        generic_ops::u8_table_lookup_128_xor_in_range(self, table, indices)
+    }
+    #[inline(always)]
+    fn bytes_popcount(self, slice: &[u8]) -> usize {
+        generic_ops::popcount_bytes_u8_simd(self, slice)
+    }
+    #[inline(always)]
+    fn u32_msb_to_bitmask(self, a: __m256i) -> u64 {
+        avx_call!(self, |a: __m256i| -> u64 {
+            _mm256_movemask_ps(_mm256_castsi256_ps(a)) as u32 as u64
         })
     }
 }
@@ -192,6 +306,10 @@ impl MaskBackend<W8> for AvxDescriptor {
                 (31 - inv.leading_zeros()) as usize
             }
         })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m256i {
+        generic_ops::mask_from_bitmask_w8(self, bits)
     }
 }
 
@@ -279,6 +397,10 @@ impl MaskBackend<W16> for AvxDescriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m256i {
+        generic_ops::mask_from_bitmask_w16(self, bits)
+    }
 }
 
 impl MaskBackend<W32> for AvxDescriptor {
@@ -362,6 +484,10 @@ impl MaskBackend<W32> for AvxDescriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m256 {
+        generic_ops::mask_from_bitmask_w32(self, bits)
+    }
 }
 
 impl MaskBackend<W64> for AvxDescriptor {
@@ -444,6 +570,10 @@ impl MaskBackend<W64> for AvxDescriptor {
                 (31 - inv.leading_zeros()) as usize
             }
         })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> __m256d {
+        generic_ops::mask_from_bitmask_w64(self, bits)
     }
 }
 
@@ -3546,6 +3676,146 @@ impl U8ExtraBackend for AvxDescriptor {
                 a,
                 _mm256_and_si256(_mm256_srli_epi16::<4>(indices), _mm256_set1_epi8(0x0F)),
             )
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_msb0(self, a: __m256i, indices: __m256i) -> __m256i {
+        avx_call!(self, |a: __m256i, indices: __m256i| -> __m256i {
+            _mm256_shuffle_epi8(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_lt16_or_msb(self, a: __m256i, indices: __m256i) -> __m256i {
+        avx_call!(self, |a: __m256i, indices: __m256i| -> __m256i {
+            _mm256_shuffle_epi8(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_concat_even(self, lo: __m256i, hi: __m256i) -> __m256i {
+        avx_call!(self, |lo: __m256i, hi: __m256i| -> __m256i {
+            let m = _mm256_set1_epi16(0x00FF);
+            _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(
+                _mm256_and_si256(lo, m),
+                _mm256_and_si256(hi, m),
+            ))
+        })
+    }
+    #[inline(always)]
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> __m256i {
+        avx_call!(self, |mem: &[u8; 8]| -> __m256i {
+            _mm256_zextsi128_si256(arch_ops::_mm_loadu_si64_u8(mem))
+        })
+    }
+    #[inline(always)]
+    fn u8_two_tables_lookup_128_in_range(
+        self,
+        a: __m128i,
+        b: __m128i,
+        indices: __m128i,
+    ) -> __m128i {
+        avx_call!(self, |a: __m128i,
+                         b: __m128i,
+                         indices: __m128i|
+         -> __m128i {
+            let lo = _mm_shuffle_epi8(a, indices);
+            let hi = _mm_shuffle_epi8(b, indices);
+            _mm_blendv_epi8(lo, hi, _mm_slli_epi16::<3>(indices))
+        })
+    }
+    #[inline(always)]
+    fn u8_partition_store(
+        self,
+        v: __m256i,
+        mask: __m256i,
+        left: &mut [u8],
+        right: &mut [u8],
+    ) -> (usize, usize) {
+        if let (Some(left), Some(right)) =
+            (left.first_chunk_mut::<32>(), right.first_chunk_mut::<32>())
+        {
+            avx_call!(self, |v: __m256i,
+                             mask: __m256i,
+                             left: &mut [u8; 32],
+                             right: &mut [u8; 32]|
+             -> (usize, usize) {
+                arch_ops::u8_partition_store_avx2(v, mask, left, right)
+            })
+        } else {
+            generic_ops::u8_partition_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                left,
+                right,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_compress_store(self, v: __m256i, mask: __m256i, dest: &mut [u8]) -> usize {
+        if let Some(dest) = dest.first_chunk_mut::<32>() {
+            avx_call!(self, |v: __m256i,
+                             mask: __m256i,
+                             dest: &mut [u8; 32]|
+             -> usize {
+                arch_ops::u8_compress_store_avx2(v, mask, dest)
+            })
+        } else {
+            generic_ops::u8_compress_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                dest,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_sum_to_u64(self, a: __m256i) -> u64 {
+        avx_call!(self, |a: __m256i| -> u64 {
+            let sad = _mm256_sad_epu8(a, _mm256_setzero_si256());
+            let s = _mm_add_epi64(
+                _mm256_castsi256_si128(sad),
+                _mm256_extracti128_si256::<1>(sad),
+            );
+            (_mm_cvtsi128_si64(s) as u64).wrapping_add(_mm_extract_epi64::<1>(s) as u64)
+        })
+    }
+}
+
+impl U32ExtraBackend for AvxDescriptor {
+    #[inline(always)]
+    fn u32_table_lookup_lanes(self, a: __m256i, indices: __m256i) -> __m256i {
+        avx_call!(self, |a: __m256i, indices: __m256i| -> __m256i {
+            _mm256_permutevar8x32_epi32(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u32_two_tables_lookup_lanes(self, a: __m256i, b: __m256i, indices: __m256i) -> __m256i {
+        avx_call!(self, |a: __m256i,
+                         b: __m256i,
+                         indices: __m256i|
+         -> __m256i {
+            let va = _mm256_permutevar8x32_epi32(a, indices);
+            let vb = _mm256_permutevar8x32_epi32(b, indices);
+            let sel = _mm256_slli_epi32::<28>(indices);
+            _mm256_castps_si256(_mm256_blendv_ps(
+                _mm256_castsi256_ps(va),
+                _mm256_castsi256_ps(vb),
+                _mm256_castsi256_ps(sel),
+            ))
+        })
+    }
+    #[inline(always)]
+    fn u32_load_from_u8(self, mem: &[u8]) -> __m256i {
+        avx_call!(self, |mem: &[u8]| -> __m256i {
+            _mm256_cvtepu8_epi32(arch_ops::_mm_loadu_si64_u8(mem.first_chunk().unwrap()))
+        })
+    }
+    #[inline(always)]
+    fn u32_compress_zero(self, mask_bits: u64, src: __m256i) -> __m256i {
+        avx_call!(self, |mask_bits: u64, src: __m256i| -> __m256i {
+            let idx = _mm256_cvtepi8_epi32(arch_ops::_mm_loadu_si64_u8(
+                &generic_ops::COMPRESS_U32_8[(mask_bits & 0xFF) as usize],
+            ));
+            let perm = _mm256_permutevar8x32_epi32(src, idx);
+            _mm256_andnot_si256(_mm256_srai_epi32::<31>(idx), perm)
         })
     }
 }

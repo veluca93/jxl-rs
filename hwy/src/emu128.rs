@@ -11,7 +11,7 @@ use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, F32ExtraBackend, F64ExtraBackend,
     FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend, IntBitBackend, LaneBackend,
     MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend, SatBackend, SignedBackend,
-    U8ExtraBackend,
+    U8ExtraBackend, U32ExtraBackend,
 };
 use crate::{SimdDescriptor, SimdDescriptor128, TypeFamily, W8, W16, W32, W64, f16, generic_ops};
 
@@ -35,6 +35,7 @@ impl SimdDescriptor128 for Emu128Descriptor {}
 impl SimdDescriptor for Emu128Descriptor {
     const BYTES: usize = 16;
     const IS_EMULATED: bool = true;
+    const HAS_FAST_BYTE_EXPAND_COMPRESS: bool = false;
     type Descriptor256 = Self;
     type Descriptor128 = Self;
 
@@ -88,6 +89,16 @@ impl BytesBackend for Emu128Descriptor {
     type RawBytes = [u8; 16];
 
     #[inline(always)]
+    fn load_dup128_bytes(self, mem: &[u8; 16]) -> [u8; 16] {
+        *mem
+    }
+
+    #[inline(always)]
+    fn broadcast_128_bytes(self, v: [u8; 16]) -> [u8; 16] {
+        v
+    }
+
+    #[inline(always)]
     fn combine_shift_right_bytes(self, lo: [u8; 16], hi: [u8; 16], offset: usize) -> [u8; 16] {
         debug_assert!(offset > 0 && offset < 16);
         from_fn(|i| {
@@ -98,10 +109,30 @@ impl BytesBackend for Emu128Descriptor {
             }
         })
     }
+
+    #[inline(always)]
+    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: [u8; 16]) -> [u8; 16] {
+        if BLOCKS == 0 { a } else { [0u8; 16] }
+    }
+
+    #[inline(always)]
+    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: [u8; 16]) -> [u8; 16] {
+        if BYTES == 0 {
+            return a;
+        }
+        if BYTES >= 16 {
+            return [0u8; 16];
+        }
+        let mut out = [0u8; 16];
+        out[BYTES..].copy_from_slice(&a[..16 - BYTES]);
+        out
+    }
 }
 
 impl DescriptorSealed for Emu128Descriptor {
     type RawBf16Table8 = [u8; 16];
+    type RawU8Table64 = [[u8; 16]; 4];
+    type RawU8Table128 = ([[u8; 16]; 4], [[u8; 16]; 4]);
 
     #[inline(always)]
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> [u8; 16] {
@@ -115,6 +146,30 @@ impl DescriptorSealed for Emu128Descriptor {
             let b = [table[2 * idx[i]], table[2 * idx[i] + 1]];
             f32::from_bits((u16::from_ne_bytes(b) as u32) << 16)
         })
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> [[u8; 16]; 4] {
+        generic_ops::prepare_u8_table_64_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_64_in_range(self, table: [[u8; 16]; 4], indices: [u8; 16]) -> [u8; 16] {
+        generic_ops::u8_table_lookup_64_xor_in_range(self, table, indices)
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> ([[u8; 16]; 4], [[u8; 16]; 4]) {
+        generic_ops::prepare_u8_table_128_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_128_in_range(
+        self,
+        table: ([[u8; 16]; 4], [[u8; 16]; 4]),
+        indices: [u8; 16],
+    ) -> [u8; 16] {
+        generic_ops::u8_table_lookup_128_xor_in_range(self, table, indices)
     }
 }
 
@@ -173,6 +228,10 @@ macro_rules! impl_emu_mask {
             #[inline(always)]
             fn mask_last_false(self, a: [bool; $n]) -> usize {
                 a.iter().rposition(|&x| !x).unwrap_or($n)
+            }
+            #[inline(always)]
+            fn mask_from_bitmask(self, bits: u64) -> [bool; $n] {
+                from_fn(|i| ((bits >> i) & 1) != 0)
             }
         }
     };
@@ -727,5 +786,67 @@ impl U8ExtraBackend for Emu128Descriptor {
     #[inline(always)]
     fn u8_swizzle_128_nibbles_hi(self, a: [u8; 16], indices: [u8; 16]) -> [u8; 16] {
         indices.map(|idx| a[(idx >> 4) as usize])
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_msb0(self, a: [u8; 16], indices: [u8; 16]) -> [u8; 16] {
+        indices.map(|idx| {
+            if (idx & 0x80) != 0 {
+                0
+            } else {
+                a[(idx & 0x0F) as usize]
+            }
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_lt16_or_msb(self, a: [u8; 16], indices: [u8; 16]) -> [u8; 16] {
+        indices.map(|idx| {
+            debug_assert!(!(16..128).contains(&idx));
+            if idx < 16 { a[idx as usize] } else { 0 }
+        })
+    }
+    #[inline(always)]
+    fn u8_concat_even(self, lo: [u8; 16], hi: [u8; 16]) -> [u8; 16] {
+        from_fn(|i| if i < 8 { lo[2 * i] } else { hi[2 * (i - 8)] })
+    }
+    #[inline(always)]
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> [u8; 16] {
+        [
+            mem[0], mem[1], mem[2], mem[3], mem[4], mem[5], mem[6], mem[7], 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+    }
+    #[inline(always)]
+    fn u8_two_tables_lookup_128_in_range(
+        self,
+        a: [u8; 16],
+        b: [u8; 16],
+        indices: [u8; 16],
+    ) -> [u8; 16] {
+        indices.map(|idx| {
+            debug_assert!(idx < 32);
+            let i = (idx & 0x1F) as usize;
+            if i < 16 { a[i] } else { b[i - 16] }
+        })
+    }
+    #[inline(always)]
+    fn u8_sum_to_u64(self, a: [u8; 16]) -> u64 {
+        a.into_iter().map(|x| x as u64).sum()
+    }
+}
+
+impl U32ExtraBackend for Emu128Descriptor {
+    #[inline(always)]
+    fn u32_table_lookup_lanes(self, a: [u32; 4], indices: [u32; 4]) -> [u32; 4] {
+        indices.map(|idx| a[(idx as usize) & 3])
+    }
+    #[inline(always)]
+    fn u32_two_tables_lookup_lanes(self, a: [u32; 4], b: [u32; 4], indices: [u32; 4]) -> [u32; 4] {
+        indices.map(|idx| {
+            let i = (idx as usize) & 7;
+            if i < 4 { a[i] } else { b[i - 4] }
+        })
+    }
+    #[inline(always)]
+    fn u32_load_from_u8(self, mem: &[u8]) -> [u32; 4] {
+        mem.first_chunk::<4>().unwrap().map(|x| x as u32)
     }
 }

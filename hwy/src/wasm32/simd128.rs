@@ -15,12 +15,22 @@ use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,
     F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,
     IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,
-    SatBackend, SignedBackend, U8ExtraBackend,
+    SatBackend, SignedBackend, U8ExtraBackend, U32ExtraBackend,
 };
 use crate::{W8, W16, W32, W64, generic_ops};
 
 impl BytesBackend for Simd128Descriptor {
     type RawBytes = v128;
+    #[inline(always)]
+    fn load_dup128_bytes(self, mem: &[u8; 16]) -> v128 {
+        simd128_call!(self, |mem: &[u8; 16]| -> v128 {
+            arch_ops::v128_load_u8(mem)
+        })
+    }
+    #[inline(always)]
+    fn broadcast_128_bytes(self, v: v128) -> v128 {
+        v
+    }
     #[inline(always)]
     fn combine_shift_right_bytes(self, lo: v128, hi: v128, offset: usize) -> v128 {
         match offset {
@@ -88,10 +98,117 @@ impl BytesBackend for Simd128Descriptor {
             _ => unreachable!(),
         }
     }
+    #[inline(always)]
+    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: v128) -> v128 {
+        if BLOCKS == 0 {
+            a
+        } else {
+            simd128_call!(self, || -> v128 { u8x16_splat(0) })
+        }
+    }
+    #[inline(always)]
+    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: v128) -> v128 {
+        match BYTES {
+            0 => a,
+            1 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            2 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            3 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            4 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            5 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            6 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            7 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            8 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            9 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            10 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            11 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            12 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            13 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            14 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            15 => simd128_call!(self, |a: v128| -> v128 {
+                i8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>(
+                    u8x16_splat(0),
+                    a,
+                )
+            }),
+            _ => simd128_call!(self, || -> v128 { u8x16_splat(0) }),
+        }
+    }
 }
 
 impl DescriptorSealed for Simd128Descriptor {
     type RawBf16Table8 = v128;
+    type RawU8Table64 = [v128; 4];
+    type RawU8Table128 = ([v128; 4], [v128; 4]);
 
     #[inline(always)]
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> v128 {
@@ -106,6 +223,34 @@ impl DescriptorSealed for Simd128Descriptor {
             crate::SimdVec(indices, self),
         )
         .0
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> [v128; 4] {
+        generic_ops::prepare_u8_table_64_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_64_in_range(self, table: [v128; 4], indices: v128) -> v128 {
+        generic_ops::u8_table_lookup_64_xor_in_range(self, table, indices)
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> ([v128; 4], [v128; 4]) {
+        generic_ops::prepare_u8_table_128_xor(self, table)
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_128_in_range(self, table: ([v128; 4], [v128; 4]), indices: v128) -> v128 {
+        generic_ops::u8_table_lookup_128_xor_in_range(self, table, indices)
+    }
+    #[inline(always)]
+    fn bytes_popcount(self, slice: &[u8]) -> usize {
+        generic_ops::popcount_bytes_u8_simd(self, slice)
+    }
+    #[inline(always)]
+    fn u32_msb_to_bitmask(self, a: v128) -> u64 {
+        simd128_call!(self, |a: v128| -> u64 { i32x4_bitmask(a) as u64 })
     }
 }
 
@@ -178,6 +323,10 @@ impl MaskBackend<W8> for Simd128Descriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> v128 {
+        generic_ops::mask_from_bitmask_w8(self, bits)
+    }
 }
 
 impl MaskBackend<W16> for Simd128Descriptor {
@@ -248,6 +397,10 @@ impl MaskBackend<W16> for Simd128Descriptor {
                 (31 - inv.leading_zeros()) as usize
             }
         })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> v128 {
+        generic_ops::mask_from_bitmask_w16(self, bits)
     }
 }
 
@@ -320,6 +473,10 @@ impl MaskBackend<W32> for Simd128Descriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> v128 {
+        generic_ops::mask_from_bitmask_w32(self, bits)
+    }
 }
 
 impl MaskBackend<W64> for Simd128Descriptor {
@@ -390,6 +547,10 @@ impl MaskBackend<W64> for Simd128Descriptor {
                 (31 - inv.leading_zeros()) as usize
             }
         })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> v128 {
+        generic_ops::mask_from_bitmask_w64(self, bits)
     }
 }
 
@@ -1126,10 +1287,6 @@ impl IntBitBackend<i8> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { i8x16_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 { u8x16_popcnt(a) })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> i8 {
         simd128_call!(self, |a: v128| -> i8 {
             let q = u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a);
@@ -1148,6 +1305,10 @@ impl IntBitBackend<i8> for Simd128Descriptor {
             let q = q & (q >> 8);
             q as i8
         })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 { u8x16_popcnt(a) })
     }
 }
 
@@ -1371,10 +1532,6 @@ impl IntBitBackend<u8> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { u8x16_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 { u8x16_popcnt(a) })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> u8 {
         simd128_call!(self, |a: v128| -> u8 {
             let q = u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a);
@@ -1393,6 +1550,10 @@ impl IntBitBackend<u8> for Simd128Descriptor {
             let q = q & (q >> 8);
             q as u8
         })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 { u8x16_popcnt(a) })
     }
 }
 
@@ -1625,12 +1786,6 @@ impl IntBitBackend<i16> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { i16x8_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 {
-            u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> i16 {
         simd128_call!(self, |a: v128| -> i16 {
             let q = u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a);
@@ -1646,6 +1801,12 @@ impl IntBitBackend<i16> for Simd128Descriptor {
             let q = q & (q >> 32);
             let q = q & (q >> 16);
             q as i16
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 {
+            u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a))
         })
     }
 }
@@ -1864,12 +2025,6 @@ impl IntBitBackend<u16> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { u16x8_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 {
-            u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> u16 {
         simd128_call!(self, |a: v128| -> u16 {
             let q = u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a);
@@ -1885,6 +2040,12 @@ impl IntBitBackend<u16> for Simd128Descriptor {
             let q = q & (q >> 32);
             let q = q & (q >> 16);
             q as u16
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 {
+            u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a))
         })
     }
 }
@@ -2117,12 +2278,6 @@ impl IntBitBackend<i32> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { i32x4_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 {
-            u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> i32 {
         simd128_call!(self, |a: v128| -> i32 {
             let q = u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a);
@@ -2136,6 +2291,12 @@ impl IntBitBackend<i32> for Simd128Descriptor {
             let q = u64x2_extract_lane::<0>(a) & u64x2_extract_lane::<1>(a);
             let q = q & (q >> 32);
             q as i32
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 {
+            u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)))
         })
     }
 }
@@ -2342,12 +2503,6 @@ impl IntBitBackend<u32> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { u32x4_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 {
-            u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> u32 {
         simd128_call!(self, |a: v128| -> u32 {
             let q = u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a);
@@ -2361,6 +2516,12 @@ impl IntBitBackend<u32> for Simd128Descriptor {
             let q = u64x2_extract_lane::<0>(a) & u64x2_extract_lane::<1>(a);
             let q = q & (q >> 32);
             q as u32
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 {
+            u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)))
         })
     }
 }
@@ -2585,13 +2746,6 @@ impl IntBitBackend<i64> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { i64x2_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 {
-            let p = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)));
-            i64x2_add(u64x2_shr(i64x2_shl(p, 32), 32), u64x2_shr(p, 32))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> i64 {
         simd128_call!(self, |a: v128| -> i64 {
             (u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a)) as i64
@@ -2601,6 +2755,13 @@ impl IntBitBackend<i64> for Simd128Descriptor {
     fn reduce_and(self, a: v128) -> i64 {
         simd128_call!(self, |a: v128| -> i64 {
             (u64x2_extract_lane::<0>(a) & u64x2_extract_lane::<1>(a)) as i64
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 {
+            let p = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)));
+            i64x2_add(u64x2_shr(i64x2_shl(p, 32), 32), u64x2_shr(p, 32))
         })
     }
 }
@@ -2818,13 +2979,6 @@ impl IntBitBackend<u64> for Simd128Descriptor {
         simd128_shift!(self, AMOUNT, |a: v128| -> v128 { u64x2_shr(a, AMOUNT) })
     }
     #[inline(always)]
-    fn count_ones(self, a: v128) -> v128 {
-        simd128_call!(self, |a: v128| -> v128 {
-            let p = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)));
-            i64x2_add(u64x2_shr(i64x2_shl(p, 32), 32), u64x2_shr(p, 32))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: v128) -> u64 {
         simd128_call!(self, |a: v128| -> u64 {
             u64x2_extract_lane::<0>(a) | u64x2_extract_lane::<1>(a)
@@ -2834,6 +2988,13 @@ impl IntBitBackend<u64> for Simd128Descriptor {
     fn reduce_and(self, a: v128) -> u64 {
         simd128_call!(self, |a: v128| -> u64 {
             u64x2_extract_lane::<0>(a) & u64x2_extract_lane::<1>(a)
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: v128) -> v128 {
+        simd128_call!(self, |a: v128| -> v128 {
+            let p = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(u8x16_popcnt(a)));
+            i64x2_add(u64x2_shr(i64x2_shl(p, 32), 32), u64x2_shr(p, 32))
         })
     }
 }
@@ -2988,6 +3149,99 @@ impl U8ExtraBackend for Simd128Descriptor {
     fn u8_swizzle_128_nibbles_hi(self, a: v128, indices: v128) -> v128 {
         simd128_call!(self, |a: v128, indices: v128| -> v128 {
             i8x16_swizzle(a, u8x16_shr(indices, 4))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_msb0(self, a: v128, indices: v128) -> v128 {
+        simd128_call!(self, |a: v128, indices: v128| -> v128 {
+            i8x16_swizzle(a, v128_and(indices, u8x16_splat(0x8F)))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_lt16_or_msb(self, a: v128, indices: v128) -> v128 {
+        simd128_call!(self, |a: v128, indices: v128| -> v128 {
+            i8x16_swizzle(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_concat_even(self, lo: v128, hi: v128) -> v128 {
+        simd128_call!(self, |lo: v128, hi: v128| -> v128 {
+            i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(lo, hi)
+        })
+    }
+    #[inline(always)]
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> v128 {
+        simd128_call!(self, |mem: &[u8; 8]| -> v128 {
+            arch_ops::v128_load64_zero_u8(mem)
+        })
+    }
+    #[inline(always)]
+    fn u8_two_tables_lookup_128_in_range(self, a: v128, b: v128, indices: v128) -> v128 {
+        simd128_call!(self, |a: v128, b: v128, indices: v128| -> v128 {
+            let lo = i8x16_swizzle(a, indices);
+            let hi = i8x16_swizzle(b, i8x16_sub(indices, u8x16_splat(16)));
+            v128_or(lo, hi)
+        })
+    }
+    #[inline(always)]
+    fn u8_compress_store(self, v: v128, mask: v128, dest: &mut [u8]) -> usize {
+        if let Some(dest) = dest.first_chunk_mut::<16>() {
+            simd128_call!(self, |v: v128, mask: v128, dest: &mut [u8; 16]| -> usize {
+                arch_ops::u8_compress_store_simd128(v, mask, dest)
+            })
+        } else {
+            generic_ops::u8_compress_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                dest,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_sum_to_u64(self, a: v128) -> u64 {
+        simd128_call!(self, |a: v128| -> u64 {
+            let p = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(a));
+            let s = i32x4_add(p, i64x2_shuffle::<1, 0>(p, p));
+            u32x4_extract_lane::<0>(i32x4_add(s, i32x4_shuffle::<1, 0, 3, 2>(s, s))) as u64
+        })
+    }
+}
+
+impl U32ExtraBackend for Simd128Descriptor {
+    #[inline(always)]
+    fn u32_table_lookup_lanes(self, a: v128, indices: v128) -> v128 {
+        generic_ops::u32_table_lookup_lanes_128(
+            self,
+            crate::SimdVec(a, self),
+            crate::SimdVec(indices, self),
+        )
+        .0
+    }
+    #[inline(always)]
+    fn u32_two_tables_lookup_lanes(self, a: v128, b: v128, indices: v128) -> v128 {
+        generic_ops::u32_two_tables_lookup_lanes_128(
+            self,
+            crate::SimdVec(a, self),
+            crate::SimdVec(b, self),
+            crate::SimdVec(indices, self),
+        )
+        .0
+    }
+    #[inline(always)]
+    fn u32_load_from_u8(self, mem: &[u8]) -> v128 {
+        simd128_call!(self, |mem: &[u8]| -> v128 {
+            u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(arch_ops::v128_load32_zero_u8(
+                mem.first_chunk().unwrap(),
+            )))
+        })
+    }
+    #[inline(always)]
+    fn u32_compress_zero(self, mask_bits: u64, src: v128) -> v128 {
+        simd128_call!(self, |mask_bits: u64, src: v128| -> v128 {
+            i8x16_swizzle(
+                src,
+                arch_ops::v128_load_u8(&generic_ops::COMPRESS_U32_4[(mask_bits & 0xF) as usize]),
+            )
         })
     }
 }

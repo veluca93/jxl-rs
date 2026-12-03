@@ -15,12 +15,22 @@ use crate::sealed::{
     ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,
     F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,
     IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,
-    SatBackend, SignedBackend, U8ExtraBackend,
+    SatBackend, SignedBackend, U8ExtraBackend, U32ExtraBackend,
 };
 use crate::{W8, W16, W32, W64, generic_ops};
 
 impl BytesBackend for NeonDescriptor {
     type RawBytes = uint8x16_t;
+    #[inline(always)]
+    fn load_dup128_bytes(self, mem: &[u8; 16]) -> uint8x16_t {
+        neon_call!(self, |mem: &[u8; 16]| -> uint8x16_t {
+            arch_ops::vld1q_u8(mem)
+        })
+    }
+    #[inline(always)]
+    fn broadcast_128_bytes(self, v: uint8x16_t) -> uint8x16_t {
+        v
+    }
     #[inline(always)]
     fn combine_shift_right_bytes(
         self,
@@ -77,10 +87,72 @@ impl BytesBackend for NeonDescriptor {
             _ => unreachable!(),
         }
     }
+    #[inline(always)]
+    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: uint8x16_t) -> uint8x16_t {
+        if BLOCKS == 0 {
+            a
+        } else {
+            neon_call!(self, || -> uint8x16_t { vdupq_n_u8(0) })
+        }
+    }
+    #[inline(always)]
+    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: uint8x16_t) -> uint8x16_t {
+        match BYTES {
+            0 => a,
+            1 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<15>(vdupq_n_u8(0), a)
+            }),
+            2 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<14>(vdupq_n_u8(0), a)
+            }),
+            3 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<13>(vdupq_n_u8(0), a)
+            }),
+            4 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<12>(vdupq_n_u8(0), a)
+            }),
+            5 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<11>(vdupq_n_u8(0), a)
+            }),
+            6 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<10>(vdupq_n_u8(0), a)
+            }),
+            7 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<9>(vdupq_n_u8(0), a)
+            }),
+            8 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<8>(vdupq_n_u8(0), a)
+            }),
+            9 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<7>(vdupq_n_u8(0), a)
+            }),
+            10 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<6>(vdupq_n_u8(0), a)
+            }),
+            11 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<5>(vdupq_n_u8(0), a)
+            }),
+            12 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<4>(vdupq_n_u8(0), a)
+            }),
+            13 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<3>(vdupq_n_u8(0), a)
+            }),
+            14 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<2>(vdupq_n_u8(0), a)
+            }),
+            15 => neon_call!(self, |a: uint8x16_t| -> uint8x16_t {
+                vextq_u8::<1>(vdupq_n_u8(0), a)
+            }),
+            _ => neon_call!(self, || -> uint8x16_t { vdupq_n_u8(0) }),
+        }
+    }
 }
 
 impl DescriptorSealed for NeonDescriptor {
     type RawBf16Table8 = uint8x16_t;
+    type RawU8Table64 = [uint8x16_t; 4];
+    type RawU8Table128 = ([uint8x16_t; 4], [uint8x16_t; 4]);
 
     #[inline(always)]
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> uint8x16_t {
@@ -95,6 +167,93 @@ impl DescriptorSealed for NeonDescriptor {
             crate::SimdVec(indices, self),
         )
         .0
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> [uint8x16_t; 4] {
+        neon_call!(self, |table: &[u8; 64]| -> [uint8x16_t; 4] {
+            [
+                arch_ops::vld1q_u8(table[0..16].try_into().unwrap()),
+                arch_ops::vld1q_u8(table[16..32].try_into().unwrap()),
+                arch_ops::vld1q_u8(table[32..48].try_into().unwrap()),
+                arch_ops::vld1q_u8(table[48..64].try_into().unwrap()),
+            ]
+        })
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_64_in_range(
+        self,
+        table: [uint8x16_t; 4],
+        indices: uint8x16_t,
+    ) -> uint8x16_t {
+        neon_call!(self, |table: [uint8x16_t; 4],
+                          indices: uint8x16_t|
+         -> uint8x16_t {
+            vqtbl4q_u8(
+                uint8x16x4_t(table[0], table[1], table[2], table[3]),
+                indices,
+            )
+        })
+    }
+
+    #[inline(always)]
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> ([uint8x16_t; 4], [uint8x16_t; 4]) {
+        (
+            self.prepare_u8_table_64(table.first_chunk().unwrap()),
+            self.prepare_u8_table_64(table.last_chunk().unwrap()),
+        )
+    }
+
+    #[inline(always)]
+    fn u8_table_lookup_128_in_range(
+        self,
+        table: ([uint8x16_t; 4], [uint8x16_t; 4]),
+        indices: uint8x16_t,
+    ) -> uint8x16_t {
+        neon_call!(self, |table: ([uint8x16_t; 4], [uint8x16_t; 4]),
+                          indices: uint8x16_t|
+         -> uint8x16_t {
+            vorrq_u8(
+                vqtbl4q_u8(
+                    uint8x16x4_t(table.0[0], table.0[1], table.0[2], table.0[3]),
+                    indices,
+                ),
+                vqtbl4q_u8(
+                    uint8x16x4_t(table.1[0], table.1[1], table.1[2], table.1[3]),
+                    vsubq_u8(indices, vdupq_n_u8(64)),
+                ),
+            )
+        })
+    }
+    #[inline(always)]
+    fn bytes_popcount(self, slice: &[u8]) -> usize {
+        generic_ops::popcount_bytes_u8_simd(self, slice)
+    }
+    #[inline(always)]
+    fn w8_mask_to_bitmask_x4(
+        self,
+        m0: uint8x16_t,
+        m1: uint8x16_t,
+        m2: uint8x16_t,
+        m3: uint8x16_t,
+    ) -> u64 {
+        neon_call!(self, |m0: uint8x16_t,
+                          m1: uint8x16_t,
+                          m2: uint8x16_t,
+                          m3: uint8x16_t|
+         -> u64 {
+            arch_ops::neon_mask8_to_bitmask_x4(m0, m1, m2, m3)
+        })
+    }
+    #[inline(always)]
+    fn u32_msb_to_bitmask(self, a: uint32x4_t) -> u64 {
+        neon_call!(self, |a: uint32x4_t| -> u64 {
+            vaddvq_u32(vshlq_u32(
+                vshrq_n_u32::<31>(a),
+                arch_ops::vld1q_s32(&[0, 1, 2, 3]),
+            )) as u64
+        })
     }
 }
 
@@ -192,6 +351,16 @@ impl MaskBackend<W8> for NeonDescriptor {
             }
         })
     }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> uint8x16_t {
+        neon_call!(self, |bits: u64| -> uint8x16_t {
+            let dup = vcombine_u8(vdup_n_u8(bits as u8), vdup_n_u8((bits >> 8) as u8));
+            vtstq_u8(
+                dup,
+                arch_ops::vld1q_u8(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]),
+            )
+        })
+    }
 }
 
 impl MaskBackend<W16> for NeonDescriptor {
@@ -277,6 +446,15 @@ impl MaskBackend<W16> for NeonDescriptor {
             } else {
                 ((63 - inv.leading_zeros()) as usize) >> 3
             }
+        })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> uint16x8_t {
+        neon_call!(self, |bits: u64| -> uint16x8_t {
+            vtstq_u16(
+                vdupq_n_u16(bits as u16),
+                arch_ops::vld1q_u16(&[1, 2, 4, 8, 16, 32, 64, 128]),
+            )
         })
     }
 }
@@ -369,6 +547,12 @@ impl MaskBackend<W32> for NeonDescriptor {
             } else {
                 ((63 - inv.leading_zeros()) as usize) >> 4
             }
+        })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> uint32x4_t {
+        neon_call!(self, |bits: u64| -> uint32x4_t {
+            vtstq_u32(vdupq_n_u32(bits as u32), arch_ops::vld1q_u32(&[1, 2, 4, 8]))
         })
     }
 }
@@ -467,6 +651,14 @@ impl MaskBackend<W64> for NeonDescriptor {
             } else {
                 ((63 - inv.leading_zeros()) as usize) >> 5
             }
+        })
+    }
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> uint64x2_t {
+        neon_call!(self, |bits: u64| -> uint64x2_t {
+            let bits = vdupq_n_u64(bits);
+            let m = arch_ops::vld1q_u64(&[1, 2]);
+            vceqq_u64(vandq_u64(bits, m), m)
         })
     }
 }
@@ -1516,12 +1708,6 @@ impl IntBitBackend<i8> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: int8x16_t) -> int8x16_t {
-        neon_call!(self, |a: int8x16_t| -> int8x16_t {
-            vreinterpretq_s8_u8(vcntq_u8(vreinterpretq_u8_s8(a)))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: int8x16_t) -> i8 {
         neon_call!(self, |a: int8x16_t| -> i8 {
             let u = vreinterpretq_u64_s8(a);
@@ -1541,6 +1727,12 @@ impl IntBitBackend<i8> for NeonDescriptor {
             let q = q & (q >> 16);
             let q = q & (q >> 8);
             q as i8
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: int8x16_t) -> int8x16_t {
+        neon_call!(self, |a: int8x16_t| -> int8x16_t {
+            vreinterpretq_s8_u8(vcntq_u8(vreinterpretq_u8_s8(a)))
         })
     }
 }
@@ -1863,10 +2055,6 @@ impl IntBitBackend<u8> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: uint8x16_t) -> uint8x16_t {
-        neon_call!(self, |a: uint8x16_t| -> uint8x16_t { vcntq_u8(a) })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: uint8x16_t) -> u8 {
         neon_call!(self, |a: uint8x16_t| -> u8 {
             let u = vreinterpretq_u64_u8(a);
@@ -1887,6 +2075,10 @@ impl IntBitBackend<u8> for NeonDescriptor {
             let q = q & (q >> 8);
             q as u8
         })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: uint8x16_t) -> uint8x16_t {
+        neon_call!(self, |a: uint8x16_t| -> uint8x16_t { vcntq_u8(a) })
     }
 }
 
@@ -2220,12 +2412,6 @@ impl IntBitBackend<i16> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: int16x8_t) -> int16x8_t {
-        neon_call!(self, |a: int16x8_t| -> int16x8_t {
-            vreinterpretq_s16_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_s16(a))))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: int16x8_t) -> i16 {
         neon_call!(self, |a: int16x8_t| -> i16 {
             let u = vreinterpretq_u64_s16(a);
@@ -2243,6 +2429,12 @@ impl IntBitBackend<i16> for NeonDescriptor {
             let q = q & (q >> 32);
             let q = q & (q >> 16);
             q as i16
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: int16x8_t) -> int16x8_t {
+        neon_call!(self, |a: int16x8_t| -> int16x8_t {
+            vreinterpretq_s16_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_s16(a))))
         })
     }
 }
@@ -2572,12 +2764,6 @@ impl IntBitBackend<u16> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: uint16x8_t) -> uint16x8_t {
-        neon_call!(self, |a: uint16x8_t| -> uint16x8_t {
-            vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u16(a)))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: uint16x8_t) -> u16 {
         neon_call!(self, |a: uint16x8_t| -> u16 {
             let u = vreinterpretq_u64_u16(a);
@@ -2595,6 +2781,12 @@ impl IntBitBackend<u16> for NeonDescriptor {
             let q = q & (q >> 32);
             let q = q & (q >> 16);
             q as u16
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: uint16x8_t) -> uint16x8_t {
+        neon_call!(self, |a: uint16x8_t| -> uint16x8_t {
+            vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u16(a)))
         })
     }
 }
@@ -2929,12 +3121,6 @@ impl IntBitBackend<i32> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: int32x4_t) -> int32x4_t {
-        neon_call!(self, |a: int32x4_t| -> int32x4_t {
-            vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_s32(a)))))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: int32x4_t) -> i32 {
         neon_call!(self, |a: int32x4_t| -> i32 {
             let u = vreinterpretq_u64_s32(a);
@@ -2950,6 +3136,12 @@ impl IntBitBackend<i32> for NeonDescriptor {
             let q = vget_lane_u64::<0>(vand_u64(vget_low_u64(u), vget_high_u64(u)));
             let q = q & (q >> 32);
             q as i32
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: int32x4_t) -> int32x4_t {
+        neon_call!(self, |a: int32x4_t| -> int32x4_t {
+            vreinterpretq_s32_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_s32(a)))))
         })
     }
 }
@@ -3264,12 +3456,6 @@ impl IntBitBackend<u32> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: uint32x4_t) -> uint32x4_t {
-        neon_call!(self, |a: uint32x4_t| -> uint32x4_t {
-            vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u32(a))))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: uint32x4_t) -> u32 {
         neon_call!(self, |a: uint32x4_t| -> u32 {
             let u = vreinterpretq_u64_u32(a);
@@ -3285,6 +3471,12 @@ impl IntBitBackend<u32> for NeonDescriptor {
             let q = vget_lane_u64::<0>(vand_u64(vget_low_u64(u), vget_high_u64(u)));
             let q = q & (q >> 32);
             q as u32
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: uint32x4_t) -> uint32x4_t {
+        neon_call!(self, |a: uint32x4_t| -> uint32x4_t {
+            vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u32(a))))
         })
     }
 }
@@ -3617,14 +3809,6 @@ impl IntBitBackend<i64> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: int64x2_t) -> int64x2_t {
-        neon_call!(self, |a: int64x2_t| -> int64x2_t {
-            vreinterpretq_s64_u64(vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(
-                vreinterpretq_u8_s64(a),
-            )))))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: int64x2_t) -> i64 {
         neon_call!(self, |a: int64x2_t| -> i64 {
             let u = vreinterpretq_u64_s64(a);
@@ -3636,6 +3820,14 @@ impl IntBitBackend<i64> for NeonDescriptor {
         neon_call!(self, |a: int64x2_t| -> i64 {
             let u = vreinterpretq_u64_s64(a);
             (vget_lane_u64::<0>(vand_u64(vget_low_u64(u), vget_high_u64(u)))) as i64
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: int64x2_t) -> int64x2_t {
+        neon_call!(self, |a: int64x2_t| -> int64x2_t {
+            vreinterpretq_s64_u64(vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(
+                vreinterpretq_u8_s64(a),
+            )))))
         })
     }
 }
@@ -3960,12 +4152,6 @@ impl IntBitBackend<u64> for NeonDescriptor {
         })
     }
     #[inline(always)]
-    fn count_ones(self, a: uint64x2_t) -> uint64x2_t {
-        neon_call!(self, |a: uint64x2_t| -> uint64x2_t {
-            vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(a)))))
-        })
-    }
-    #[inline(always)]
     fn reduce_or(self, a: uint64x2_t) -> u64 {
         neon_call!(self, |a: uint64x2_t| -> u64 {
             vget_lane_u64::<0>(vorr_u64(vget_low_u64(a), vget_high_u64(a)))
@@ -3975,6 +4161,12 @@ impl IntBitBackend<u64> for NeonDescriptor {
     fn reduce_and(self, a: uint64x2_t) -> u64 {
         neon_call!(self, |a: uint64x2_t| -> u64 {
             vget_lane_u64::<0>(vand_u64(vget_low_u64(a), vget_high_u64(a)))
+        })
+    }
+    #[inline(always)]
+    fn count_ones(self, a: uint64x2_t) -> uint64x2_t {
+        neon_call!(self, |a: uint64x2_t| -> uint64x2_t {
+            vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(a)))))
         })
     }
 }
@@ -4139,6 +4331,149 @@ impl U8ExtraBackend for NeonDescriptor {
     fn u8_swizzle_128_nibbles_hi(self, a: uint8x16_t, indices: uint8x16_t) -> uint8x16_t {
         neon_call!(self, |a: uint8x16_t, indices: uint8x16_t| -> uint8x16_t {
             vqtbl1q_u8(a, vshrq_n_u8::<4>(indices))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_msb0(self, a: uint8x16_t, indices: uint8x16_t) -> uint8x16_t {
+        neon_call!(self, |a: uint8x16_t, indices: uint8x16_t| -> uint8x16_t {
+            vqtbl1q_u8(a, vandq_u8(indices, vdupq_n_u8(0x8F)))
+        })
+    }
+    #[inline(always)]
+    fn u8_swizzle_128_lt16_or_msb(self, a: uint8x16_t, indices: uint8x16_t) -> uint8x16_t {
+        neon_call!(self, |a: uint8x16_t, indices: uint8x16_t| -> uint8x16_t {
+            vqtbl1q_u8(a, indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_concat_even(self, lo: uint8x16_t, hi: uint8x16_t) -> uint8x16_t {
+        neon_call!(self, |lo: uint8x16_t, hi: uint8x16_t| -> uint8x16_t {
+            vuzp1q_u8(lo, hi)
+        })
+    }
+    #[inline(always)]
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> uint8x16_t {
+        neon_call!(self, |mem: &[u8; 8]| -> uint8x16_t {
+            vcombine_u8(arch_ops::vld1_u8(mem), vdup_n_u8(0))
+        })
+    }
+    #[inline(always)]
+    fn u8_two_tables_lookup_128_in_range(
+        self,
+        a: uint8x16_t,
+        b: uint8x16_t,
+        indices: uint8x16_t,
+    ) -> uint8x16_t {
+        neon_call!(self, |a: uint8x16_t,
+                          b: uint8x16_t,
+                          indices: uint8x16_t|
+         -> uint8x16_t {
+            vqtbl2q_u8(uint8x16x2_t(a, b), indices)
+        })
+    }
+    #[inline(always)]
+    fn u8_partition_store(
+        self,
+        v: uint8x16_t,
+        mask: uint8x16_t,
+        left: &mut [u8],
+        right: &mut [u8],
+    ) -> (usize, usize) {
+        if let (Some(left), Some(right)) =
+            (left.first_chunk_mut::<16>(), right.first_chunk_mut::<16>())
+        {
+            neon_call!(self, |v: uint8x16_t,
+                              mask: uint8x16_t,
+                              left: &mut [u8; 16],
+                              right: &mut [u8; 16]|
+             -> (usize, usize) {
+                arch_ops::u8_partition_store_neon(v, mask, left, right)
+            })
+        } else {
+            generic_ops::u8_partition_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                left,
+                right,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_compress_store(self, v: uint8x16_t, mask: uint8x16_t, dest: &mut [u8]) -> usize {
+        if let Some(dest) = dest.first_chunk_mut::<16>() {
+            neon_call!(self, |v: uint8x16_t,
+                              mask: uint8x16_t,
+                              dest: &mut [u8; 16]|
+             -> usize {
+                arch_ops::u8_compress_store_neon(v, mask, dest)
+            })
+        } else {
+            generic_ops::u8_compress_store_tail(
+                crate::SimdVec(v, self),
+                crate::SimdMask(mask, self),
+                dest,
+            )
+        }
+    }
+    #[inline(always)]
+    fn u8_sum_to_u64(self, a: uint8x16_t) -> u64 {
+        neon_call!(self, |a: uint8x16_t| -> u64 { vaddlvq_u8(a) as u64 })
+    }
+}
+
+impl U32ExtraBackend for NeonDescriptor {
+    #[inline(always)]
+    fn u32_table_lookup_lanes(self, a: uint32x4_t, indices: uint32x4_t) -> uint32x4_t {
+        neon_call!(self, |a: uint32x4_t, indices: uint32x4_t| -> uint32x4_t {
+            let masked = vandq_u32(indices, vdupq_n_u32(3));
+            let byte_idx = vaddq_u32(
+                vmulq_u32(masked, vdupq_n_u32(0x0404_0404)),
+                vdupq_n_u32(0x0302_0100),
+            );
+            vreinterpretq_u32_u8(vqtbl1q_u8(
+                vreinterpretq_u8_u32(a),
+                vreinterpretq_u8_u32(byte_idx),
+            ))
+        })
+    }
+    #[inline(always)]
+    fn u32_two_tables_lookup_lanes(
+        self,
+        a: uint32x4_t,
+        b: uint32x4_t,
+        indices: uint32x4_t,
+    ) -> uint32x4_t {
+        neon_call!(self, |a: uint32x4_t,
+                          b: uint32x4_t,
+                          indices: uint32x4_t|
+         -> uint32x4_t {
+            let masked = vandq_u32(indices, vdupq_n_u32(7));
+            let byte_idx = vaddq_u32(
+                vmulq_u32(masked, vdupq_n_u32(0x0404_0404)),
+                vdupq_n_u32(0x0302_0100),
+            );
+            vreinterpretq_u32_u8(vqtbl2q_u8(
+                uint8x16x2_t(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)),
+                vreinterpretq_u8_u32(byte_idx),
+            ))
+        })
+    }
+    #[inline(always)]
+    fn u32_load_from_u8(self, mem: &[u8]) -> uint32x4_t {
+        neon_call!(self, |mem: &[u8]| -> uint32x4_t {
+            let u8s = vreinterpret_u8_u32(vdup_n_u32(u32::from_ne_bytes(
+                *mem.first_chunk::<4>().unwrap(),
+            )));
+            vmovl_u16(vget_low_u16(vmovl_u8(u8s)))
+        })
+    }
+    #[inline(always)]
+    fn u32_compress_zero(self, mask_bits: u64, src: uint32x4_t) -> uint32x4_t {
+        neon_call!(self, |mask_bits: u64, src: uint32x4_t| -> uint32x4_t {
+            vreinterpretq_u32_u8(vqtbl1q_u8(
+                vreinterpretq_u8_u32(src),
+                arch_ops::vld1q_u8(&generic_ops::COMPRESS_U32_4[(mask_bits & 0xF) as usize]),
+            ))
         })
     }
 }

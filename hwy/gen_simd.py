@@ -64,6 +64,7 @@ def x86_common(bits):
   si = {128: "si128", 256: "si256", 512: "si512"}[bits]
   set64 = f"{prefix}_set1_epi64" if bits == 512 else f"{prefix}_set1_epi64x"
   is_512 = bits == 512
+  cm_name = {128: "sse42_call", 256: "avx_call", 512: "avx512_call"}[bits]
 
   def cast_i_to_f32(expr):
     return (
@@ -127,6 +128,10 @@ def x86_common(bits):
         "all": lambda a: f"{prefix}_movemask_epi8({a}) {mov8_all}",
         "any": lambda a: f"{prefix}_movemask_epi8({a}) != 0",
         "bitmask": lambda a: f"{prefix}_movemask_epi8({a}) as u32 as u64",
+        "from_bitmask": (
+            "direct",
+            lambda b: f"generic_ops::mask_from_bitmask_w8(self, {b})",
+        ),
         "first_true": lambda a: f"({prefix}_movemask_epi8({a}) as {m_ty}).trailing_zeros() as usize",
         "first_false": lambda a: f"(!({prefix}_movemask_epi8({a}) as {m_ty})).trailing_zeros() as usize",
         "last_true": lambda a: (
@@ -139,6 +144,10 @@ def x86_common(bits):
         ),
     }
     masks["W16"] = dict(masks["W8"])
+    masks["W16"]["from_bitmask"] = (
+        "direct",
+        lambda b: f"generic_ops::mask_from_bitmask_w16(self, {b})",
+    )
     masks["W16"]["first_true"] = (
         lambda a: f"(({prefix}_movemask_epi8({a}) as {m_ty}).trailing_zeros() as usize) >> 1"
     )
@@ -174,6 +183,10 @@ def x86_common(bits):
         "all": lambda a: f"{prefix}_movemask_ps({a}) {ps_all}",
         "any": lambda a: f"{prefix}_movemask_ps({a}) != 0",
         "bitmask": lambda a: f"{prefix}_movemask_ps({a}) as u32 as u64",
+        "from_bitmask": (
+            "direct",
+            lambda b: f"generic_ops::mask_from_bitmask_w32(self, {b})",
+        ),
         "first_true": lambda a: f"(({prefix}_movemask_ps({a}) as u32) | (1u32 << {l32})).trailing_zeros() as usize",
         "first_false": lambda a: f"(!({prefix}_movemask_ps({a}) as u32)).trailing_zeros() as usize",
         "last_true": lambda a: (
@@ -197,6 +210,10 @@ def x86_common(bits):
         "all": lambda a: f"{prefix}_movemask_pd({a}) {pd_all}",
         "any": lambda a: f"{prefix}_movemask_pd({a}) != 0",
         "bitmask": lambda a: f"{prefix}_movemask_pd({a}) as u32 as u64",
+        "from_bitmask": (
+            "direct",
+            lambda b: f"generic_ops::mask_from_bitmask_w64(self, {b})",
+        ),
         "first_true": lambda a: f"(({prefix}_movemask_pd({a}) as u32) | (1u32 << {l64})).trailing_zeros() as usize",
         "first_false": lambda a: f"(!({prefix}_movemask_pd({a}) as u32)).trailing_zeros() as usize",
         "last_true": lambda a: (
@@ -220,6 +237,12 @@ def x86_common(bits):
           "all": lambda a, mt=mt: f"{a} == {mt}::MAX",
           "any": lambda a: f"{a} != 0",
           "bitmask": (lambda a: a) if wn == "W8" else (lambda a: f"{a} as u64"),
+          "from_bitmask": (
+              "direct",
+              (lambda b: b)
+              if wn == "W8"
+              else (lambda b, mt=mt: f"{b} as {mt}"),
+          ),
           "first_true": lambda a: f"{a}.trailing_zeros() as usize",
           "first_false": lambda a: f"(!{a}).trailing_zeros() as usize",
           "last_true": lambda a, ml=ml: (
@@ -754,8 +777,92 @@ def x86_common(bits):
           f"            generic_ops::int_count_ones_default::<{t}, Self>(self, a)\n"
           f"        }}"
       )
+    if is_512 and t == "u8":
+      si2_idx0 = ", ".join(str(j) for i in range(32) for j in (i, 64 + i))
+      si2_idx1 = ", ".join(str(j) for i in range(32, 64) for j in (i, 64 + i))
+      si3_chunks = []
+      for k in range(3):
+        ab_idx = []
+        c_idx = []
+        c_mask = 0
+        for p in range(64):
+          g = 64 * k + p
+          chan, elem = g % 3, g // 3
+          if chan == 0:
+            ab_idx.append(str(elem))
+            c_idx.append("0")
+          elif chan == 1:
+            ab_idx.append(str(64 + elem))
+            c_idx.append("0")
+          else:
+            ab_idx.append("0")
+            c_idx.append(str(elem))
+            c_mask |= 1 << p
+        si3_chunks.append(
+            (", ".join(ab_idx), ", ".join(c_idx), f"0x{c_mask:016x}u64")
+        )
+      si2_body = (
+          "if let Some(icl) = self.as_icl() {\n"
+          "            let dst: &mut [u8; 128] = dest.first_chunk_mut::<128>().unwrap();\n"
+          "            avx512icl_call!(icl, |a: __m512i, b: __m512i, dst: &mut [u8;"
+          f" 128]| {{\n                const IDX0: [u8; 64] = [{si2_idx0}];\n"
+          f"                const IDX1: [u8; 64] = [{si2_idx1}];\n"
+          "                let o0 = _mm512_permutex2var_epi8(a,"
+          " arch_ops::_mm512_loadu_si512_u8(&IDX0), b);\n"
+          "                let o1 = _mm512_permutex2var_epi8(a,"
+          " arch_ops::_mm512_loadu_si512_u8(&IDX1), b);\n"
+          "                arch_ops::_mm512_storeu_si512_u8(dst.first_chunk_mut().unwrap(),"
+          " o0);\n"
+          "                arch_ops::_mm512_storeu_si512_u8(dst.last_chunk_mut().unwrap(),"
+          " o1);\n            });\n        } else {\n"
+          "            generic_ops::store_interleaved_2(self, a, b, dest);\n        }"
+      )
+      si3_body = (
+          "if let Some(icl) = self.as_icl() {\n"
+          "            let dst: &mut [u8; 192] = dest.first_chunk_mut::<192>().unwrap();\n"
+          "            avx512icl_call!(icl, |a: __m512i, b: __m512i, c: __m512i,"
+          " dst: &mut [u8; 192]| {\n                const IDX0_AB: [u8; 64] ="
+          f" [{si3_chunks[0][0]}];\n                const IDX0_C: [u8; 64] ="
+          f" [{si3_chunks[0][1]}];\n                const IDX1_AB: [u8; 64] ="
+          f" [{si3_chunks[1][0]}];\n                const IDX1_C: [u8; 64] ="
+          f" [{si3_chunks[1][1]}];\n                const IDX2_AB: [u8; 64] ="
+          f" [{si3_chunks[2][0]}];\n                const IDX2_C: [u8; 64] ="
+          f" [{si3_chunks[2][1]}];\n                let o0 ="
+          " _mm512_mask_permutexvar_epi8(\n"
+          "                    _mm512_permutex2var_epi8(a,"
+          " arch_ops::_mm512_loadu_si512_u8(&IDX0_AB), b),\n"
+          f"                    {si3_chunks[0][2]},\n"
+          "                    arch_ops::_mm512_loadu_si512_u8(&IDX0_C),\n"
+          "                    c,\n                );\n                let o1 ="
+          " _mm512_mask_permutexvar_epi8(\n"
+          "                    _mm512_permutex2var_epi8(a,"
+          " arch_ops::_mm512_loadu_si512_u8(&IDX1_AB), b),\n"
+          f"                    {si3_chunks[1][2]},\n"
+          "                    arch_ops::_mm512_loadu_si512_u8(&IDX1_C),\n"
+          "                    c,\n                );\n                let o2 ="
+          " _mm512_mask_permutexvar_epi8(\n"
+          "                    _mm512_permutex2var_epi8(a,"
+          " arch_ops::_mm512_loadu_si512_u8(&IDX2_AB), b),\n"
+          f"                    {si3_chunks[2][2]},\n"
+          "                    arch_ops::_mm512_loadu_si512_u8(&IDX2_C),\n"
+          "                    c,\n                );\n"
+          "                let (c0, rest) = dst.split_at_mut(64);\n"
+          "                let (c1, c2) = rest.split_at_mut(64);\n"
+          "                arch_ops::_mm512_storeu_si512_u8(c0.first_chunk_mut().unwrap(),"
+          " o0);\n"
+          "                arch_ops::_mm512_storeu_si512_u8(c1.first_chunk_mut().unwrap(),"
+          " o1);\n"
+          "                arch_ops::_mm512_storeu_si512_u8(c2.first_chunk_mut().unwrap(),"
+          " o2);\n            });\n        } else {\n"
+          "            generic_ops::store_interleaved_3(self, a, b, c, dest);\n        }"
+      )
+      d["si2_direct"] = si2_body
+      d["si3_direct"] = si3_body
     types[t] = d
 
+  even_64_idx = ", ".join(
+      [str(2 * i) for i in range(32)] + [str(64 + 2 * i) for i in range(32)]
+  )
   extra_specs = {
       128: {
           "f32_as_i32": ("call", lambda a: f"_mm_cvttps_epi32({a})"),
@@ -858,6 +965,105 @@ def x86_common(bits):
               "call",
               lambda a, idx: (
                   f"_mm_shuffle_epi8({a}, _mm_and_si128(_mm_srli_epi16::<4>({idx}), _mm_set1_epi8(0x0F)))"
+              ),
+          ),
+          "u8_swizzle_128_msb0": ("call", fn_op("_mm_shuffle_epi8")),
+          "u8_swizzle_128_lt16_or_msb": ("call", fn_op("_mm_shuffle_epi8")),
+          "u8_concat_even": (
+              "call",
+              lambda lo, hi: (
+                  "let m = _mm_set1_epi16(0x00FF);"
+                  f" _mm_packus_epi16(_mm_and_si128({lo}, m),"
+                  f" _mm_and_si128({hi}, m))"
+              ),
+          ),
+          "u8_load_low64_zero": (
+              "call",
+              lambda mem: f"arch_ops::_mm_loadu_si64_u8({mem})",
+          ),
+          "u8_two_tables_lookup_128_in_range": (
+              "call",
+              lambda a, b, idx: (
+                  f"let lo = _mm_shuffle_epi8({a}, {idx}); "
+                  f"let hi = _mm_shuffle_epi8({b}, {idx}); "
+                  f"_mm_blendv_epi8(lo, hi, _mm_slli_epi16::<3>({idx}))"
+              ),
+          ),
+          "u32_table_lookup_lanes": (
+              "direct",
+              lambda a, idx: (
+                  "generic_ops::u32_table_lookup_lanes_128(self,"
+                  f" crate::SimdVec({a}, self), crate::SimdVec({idx}, self)).0"
+              ),
+          ),
+          "u32_two_tables_lookup_lanes": (
+              "direct",
+              lambda a, b, idx: (
+                  "generic_ops::u32_two_tables_lookup_lanes_128(self,"
+                  f" crate::SimdVec({a}, self), crate::SimdVec({b}, self),"
+                  f" crate::SimdVec({idx}, self)).0"
+              ),
+          ),
+          "u32_load_from_u8": (
+              "call",
+              lambda mem: (
+                  f"_mm_cvtepu8_epi32(arch_ops::_mm_loadu_si32_u8({mem}.first_chunk().unwrap()))"
+              ),
+          ),
+          "u32_compress_zero": (
+              "call",
+              lambda mask_bits, src: (
+                  f"_mm_shuffle_epi8({src},"
+                  f" arch_ops::_mm_loadu_si128_u8(&generic_ops::COMPRESS_U32_4[({mask_bits}"
+                  " & 0xF) as usize]))"
+              ),
+          ),
+          "u8_compress_store": (
+              "direct",
+              lambda v, mask, dest: (
+                  f"if let Some(dest) = {dest}.first_chunk_mut::<16>() {{\n    "
+                  "        sse42_call!(self, |v: __m128i, mask: __m128i, dest:"
+                  " &mut [u8; 16]| -> usize {\n               "
+                  " arch_ops::u8_compress_store_sse42(v, mask, dest)\n        "
+                  "    })\n        } else {\n           "
+                  f" generic_ops::u8_compress_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {dest})\n        }}"
+              ),
+          ),
+          "u8_partition_store": (
+              "direct",
+              lambda v, mask, left, right: (
+                  "if let (Some(left), Some(right)) ="
+                  f" ({left}.first_chunk_mut::<16>(),"
+                  f" {right}.first_chunk_mut::<16>()) {{\n           "
+                  " sse42_call!(self, |v: __m128i, mask: __m128i, left: &mut"
+                  " [u8; 16], right: &mut [u8; 16]| -> (usize, usize) {\n    "
+                  "            arch_ops::u8_partition_store_sse42(v, mask,"
+                  " left, right)\n            })\n        } else {\n       "
+                  f"    generic_ops::u8_partition_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {left}, {right})\n  "
+                  "      }"
+              ),
+          ),
+          "bytes_popcount": (
+              "direct",
+              lambda slice: (
+                  f"if {slice}.len() < 64 {{"
+                  f" generic_ops::popcount_bytes_lt64({slice}) }} else {{"
+                  " sse42_call!(self, |slice: &[u8]| -> usize {"
+                  " arch_ops::popcount_bytes_popcnt(slice) }) }"
+              ),
+          ),
+          "u32_msb_to_bitmask": (
+              "call",
+              lambda a: f"_mm_movemask_ps(_mm_castsi128_ps({a})) as u32 as u64",
+          ),
+          "u8_sum_to_u64": (
+              "call",
+              lambda a: (
+                  f"let s = _mm_sad_epu8({a}, _mm_setzero_si128());"
+                  " (_mm_cvtsi128_si64(s) as"
+                  " u64).wrapping_add(_mm_extract_epi64::<1>(s) as u64)"
               ),
           ),
       },
@@ -987,6 +1193,108 @@ def x86_common(bits):
                   f"_mm256_shuffle_epi8({a}, _mm256_and_si256(_mm256_srli_epi16::<4>({idx}), _mm256_set1_epi8(0x0F)))"
               ),
           ),
+          "u8_swizzle_128_msb0": ("call", fn_op("_mm256_shuffle_epi8")),
+          "u8_swizzle_128_lt16_or_msb": ("call", fn_op("_mm256_shuffle_epi8")),
+          "u8_concat_even": (
+              "call",
+              lambda lo, hi: (
+                  "let m = _mm256_set1_epi16(0x00FF);"
+                  f" _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(_mm256_and_si256({lo},"
+                  f" m), _mm256_and_si256({hi}, m)))"
+              ),
+          ),
+          "u8_load_low64_zero": (
+              "call",
+              lambda mem: (
+                  f"_mm256_zextsi128_si256(arch_ops::_mm_loadu_si64_u8({mem}))"
+              ),
+          ),
+          "u8_two_tables_lookup_128_in_range": (
+              "call",
+              lambda a, b, idx: (
+                  f"let lo = _mm_shuffle_epi8({a}, {idx}); "
+                  f"let hi = _mm_shuffle_epi8({b}, {idx}); "
+                  f"_mm_blendv_epi8(lo, hi, _mm_slli_epi16::<3>({idx}))"
+              ),
+          ),
+          "u32_table_lookup_lanes": (
+              "call",
+              fn_op("_mm256_permutevar8x32_epi32"),
+          ),
+          "u32_two_tables_lookup_lanes": (
+              "call",
+              lambda a, b, idx: (
+                  f"let va = _mm256_permutevar8x32_epi32({a}, {idx}); let vb ="
+                  f" _mm256_permutevar8x32_epi32({b}, {idx}); let sel ="
+                  f" _mm256_slli_epi32::<28>({idx});"
+                  " _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(va),"
+                  " _mm256_castsi256_ps(vb), _mm256_castsi256_ps(sel)))"
+              ),
+          ),
+          "u32_load_from_u8": (
+              "call",
+              lambda mem: (
+                  f"_mm256_cvtepu8_epi32(arch_ops::_mm_loadu_si64_u8({mem}.first_chunk().unwrap()))"
+              ),
+          ),
+          "u32_compress_zero": (
+              "call",
+              lambda mask_bits, src: (
+                  "let idx ="
+                  f" _mm256_cvtepi8_epi32(arch_ops::_mm_loadu_si64_u8(&generic_ops::COMPRESS_U32_8[({mask_bits}"
+                  " & 0xFF) as usize])); let perm ="
+                  f" _mm256_permutevar8x32_epi32({src}, idx);"
+                  " _mm256_andnot_si256(_mm256_srai_epi32::<31>(idx), perm)"
+              ),
+          ),
+          "u8_compress_store": (
+              "direct",
+              lambda v, mask, dest: (
+                  f"if let Some(dest) = {dest}.first_chunk_mut::<32>() {{\n    "
+                  "        avx_call!(self, |v: __m256i, mask: __m256i, dest:"
+                  " &mut [u8; 32]| -> usize {\n               "
+                  " arch_ops::u8_compress_store_avx2(v, mask, dest)\n         "
+                  "   })\n        } else {\n           "
+                  f" generic_ops::u8_compress_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {dest})\n        }}"
+              ),
+          ),
+          "u8_partition_store": (
+              "direct",
+              lambda v, mask, left, right: (
+                  "if let (Some(left), Some(right)) ="
+                  f" ({left}.first_chunk_mut::<32>(),"
+                  f" {right}.first_chunk_mut::<32>()) {{\n           "
+                  " avx_call!(self, |v: __m256i, mask: __m256i, left: &mut"
+                  " [u8; 32], right: &mut [u8; 32]| -> (usize, usize) {\n    "
+                  "            arch_ops::u8_partition_store_avx2(v, mask,"
+                  " left, right)\n            })\n        } else {\n       "
+                  f"    generic_ops::u8_partition_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {left}, {right})\n  "
+                  "      }"
+              ),
+          ),
+          "bytes_popcount": (
+              "direct",
+              lambda slice: (
+                  f"generic_ops::popcount_bytes_u8_simd(self, {slice})"
+              ),
+          ),
+          "u32_msb_to_bitmask": (
+              "call",
+              lambda a: (
+                  f"_mm256_movemask_ps(_mm256_castsi256_ps({a})) as u32 as u64"
+              ),
+          ),
+          "u8_sum_to_u64": (
+              "call",
+              lambda a: (
+                  f"let sad = _mm256_sad_epu8({a}, _mm256_setzero_si256()); let"
+                  " s = _mm_add_epi64(_mm256_castsi256_si128(sad),"
+                  " _mm256_extracti128_si256::<1>(sad)); (_mm_cvtsi128_si64(s)"
+                  " as u64).wrapping_add(_mm_extract_epi64::<1>(s) as u64)"
+              ),
+          ),
       },
       512: {
           "f32_as_i32": ("call", lambda a: f"_mm512_cvttps_epi32({a})"),
@@ -1094,10 +1402,155 @@ def x86_common(bits):
                   f"_mm512_shuffle_epi8({a}, _mm512_and_si512(_mm512_srli_epi16::<4>({idx}), _mm512_set1_epi8(0x0F)))"
               ),
           ),
+          "u8_swizzle_128_msb0": ("call", fn_op("_mm512_shuffle_epi8")),
+          "u8_swizzle_128_lt16_or_msb": ("call", fn_op("_mm512_shuffle_epi8")),
+          "u8_concat_even": (
+              "call",
+              lambda lo, hi: (
+                  "let m = _mm512_set1_epi16(0x00FF);"
+                  " _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6,"
+                  " 1, 3, 5, 7),"
+                  f" _mm512_packus_epi16(_mm512_and_si512({lo}, m),"
+                  f" _mm512_and_si512({hi}, m)))"
+              ),
+          ),
+          "u8_load_low64_zero": (
+              "call",
+              lambda mem: (
+                  f"_mm512_zextsi128_si512(arch_ops::_mm_loadu_si64_u8({mem}))"
+              ),
+          ),
+          "u8_two_tables_lookup_128_in_range": (
+              "call",
+              lambda a, b, idx: (
+                  f"let lo = _mm_shuffle_epi8({a}, {idx}); "
+                  f"let hi = _mm_shuffle_epi8({b}, {idx}); "
+                  f"_mm_blendv_epi8(lo, hi, _mm_slli_epi16::<3>({idx}))"
+              ),
+          ),
+          "u32_table_lookup_lanes": (
+              "call",
+              lambda a, idx: f"_mm512_permutexvar_epi32({idx}, {a})",
+          ),
+          "u32_two_tables_lookup_lanes": (
+              "call",
+              lambda a, b, idx: f"_mm512_permutex2var_epi32({a}, {idx}, {b})",
+          ),
+          "u32_load_from_u8": (
+              "call",
+              lambda mem: (
+                  f"_mm512_cvtepu8_epi32(arch_ops::_mm_loadu_si128_u8({mem}.first_chunk().unwrap()))"
+              ),
+          ),
+          "u32_expand_zero": (
+              "call",
+              lambda mask, src: f"_mm512_maskz_expand_epi32({mask}, {src})",
+          ),
+          "u32_compress_zero": (
+              "call",
+              lambda mask_bits, src: (
+                  f"_mm512_maskz_compress_epi32({mask_bits} as u16, {src})"
+              ),
+          ),
+          "bytes_popcount": (
+              "direct",
+              lambda slice: f"generic_ops::popcount_bytes_u8_simd(self, {slice})",
+          ),
+          "u32_msb_to_bitmask": (
+              "call",
+              lambda a: f"_mm512_movepi32_mask({a}) as u64",
+          ),
+          "u8_sum_to_u64": (
+              "call",
+              lambda a: (
+                  f"_mm512_reduce_add_epi64(_mm512_sad_epu8({a},"
+                  " _mm512_setzero_si512())) as u64"
+              ),
+          ),
       },
   }
 
-  cm_name = {128: "sse42_call", 256: "avx_call", 512: "avx512_call"}[bits]
+  extra_512_icl = {
+      **extra_specs[512],
+      "u8_concat_even": (
+          "call",
+          lambda lo, hi, idx=even_64_idx: (
+              f"_mm512_permutex2var_epi8({lo},"
+              f" arch_ops::_mm512_loadu_si512_u8(&[{idx}]), {hi})"
+          ),
+      ),
+      "u8_two_tables_lookup_128_in_range": (
+          "call",
+          lambda a, b, idx: f"_mm_permutex2var_epi8({a}, {idx}, {b})",
+      ),
+      "u8_expand_zero": (
+          "call",
+          lambda mask_bits, src: f"_mm512_maskz_expand_epi8({mask_bits}, {src})",
+      ),
+      "u8_expand_merge": (
+          "call",
+          lambda base, mask_bits, src: (
+              f"_mm512_mask_expand_epi8({base}, {mask_bits}, {src})"
+          ),
+      ),
+      "u8_load_expand_zero": (
+          "call",
+          lambda mask_bits, mem: (
+              f"arch_ops::_mm512_maskz_expandloadu_epi8_u8({mask_bits},"
+              f" {mem}.first_chunk::<64>().unwrap())"
+          ),
+      ),
+      "u8_load_expand_merge": (
+          "call",
+          lambda base, mask_bits, mem: (
+              f"arch_ops::_mm512_mask_expandloadu_epi8_u8({base},"
+              f" {mask_bits}, {mem}.first_chunk::<64>().unwrap())"
+          ),
+      ),
+      "u8_compress_zero": (
+          "call",
+          lambda mask_bits, src: (
+              f"_mm512_maskz_compress_epi8({mask_bits}, {src})"
+          ),
+      ),
+      "u8_compress_store": (
+          "direct",
+          lambda v, mask, dest: (
+              f"if let Some(dest) = {dest}.first_chunk_mut::<64>() {{\n"
+              "            avx512icl_call!(self, |v: __m512i, mask: u64,"
+              " dest: &mut [u8; 64]| -> usize {\n"
+              "                arch_ops::_mm512_storeu_si512_u8(dest,"
+              " _mm512_maskz_compress_epi8(mask, v));\n"
+              "                mask.count_ones() as usize\n            })\n"
+              "        } else {\n"
+              f"            generic_ops::u8_compress_store_tail(crate::SimdVec({v},"
+              f" self), crate::SimdMask({mask}, self), {dest})\n        }}"
+          ),
+      ),
+      "u8_partition_store": (
+          "direct",
+          lambda v, mask, left, right: (
+              "if let (Some(left), Some(right)) ="
+              f" ({left}.first_chunk_mut::<64>(),"
+              f" {right}.first_chunk_mut::<64>()) {{\n"
+              "            avx512icl_call!(self, |v: __m512i, mask: u64,"
+              " left: &mut [u8; 64], right: &mut [u8; 64]| -> (usize, usize) {\n"
+              "                arch_ops::u8_partition_store_avx512(v, mask,"
+              " left, right)\n            })\n        } else {\n"
+              f"            generic_ops::u8_partition_store_tail(crate::SimdVec({v},"
+              f" self), crate::SimdMask({mask}, self), {left}, {right})\n"
+              "        }"
+          ),
+      ),
+      "bytes_popcount": (
+          "direct",
+          lambda slice: (
+              f"avx512icl_call!(self, |{slice}: &[u8]| -> usize {{\n"
+              f"            arch_ops::bytes_popcount_avx512({slice})\n        }})"
+          ),
+      ),
+  }
+
   if bits == 128:
     arms = "\n".join(
         f"            {k} => {emit_call(cm_name, 'self', [('lo', '__m128i'), ('hi', '__m128i')], '__m128i', f'_mm_alignr_epi8::<{k}>(hi, lo)')},"
@@ -1223,18 +1676,142 @@ def x86_common(bits):
       ),
   }[bits]
 
+  if bits == 128:
+    slide_up_128 = (
+        "if BLOCKS == 0 { a } else { "
+        f"{emit_call(cm_name, 'self', [], '__m128i', '_mm_setzero_si128()')}"
+        " }"
+    )
+    shift_bytes_up_arms = "\n".join(
+        f"            {k} =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m128i')], '__m128i', f'_mm_slli_si128::<{k}>(a)')},"
+        for k in range(1, 16)
+    )
+    shift_bytes_up_in_128 = (
+        f"match BYTES {{\n            0 => a,\n{shift_bytes_up_arms}\n         "
+        "   _ =>"
+        f" {emit_call(cm_name, 'self', [], '__m128i', '_mm_setzero_si128()')},\n"
+        "        }"
+    )
+  elif bits == 256:
+    slide_up_128 = (
+        "match BLOCKS {\n            0 => a,\n            1 =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m256i')], '__m256i', '_mm256_permute2x128_si256::<0x08>(a, a)')},\n"
+        "            _ =>"
+        f" {emit_call(cm_name, 'self', [], '__m256i', '_mm256_setzero_si256()')},\n"
+        "        }"
+    )
+    shift_bytes_up_arms = "\n".join(
+        f"            {k} =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m256i')], '__m256i', f'_mm256_bslli_epi128::<{k}>(a)')},"
+        for k in range(1, 16)
+    )
+    shift_bytes_up_in_128 = (
+        f"match BYTES {{\n            0 => a,\n{shift_bytes_up_arms}\n         "
+        "   _ =>"
+        f" {emit_call(cm_name, 'self', [], '__m256i', '_mm256_setzero_si256()')},\n"
+        "        }"
+    )
+  else:
+    slide_up_128 = (
+        "match BLOCKS {\n            0 => a,\n            1 =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m512i')], '__m512i', '_mm512_alignr_epi32::<12>(a, _mm512_setzero_si512())')},\n"
+        "            2 =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m512i')], '__m512i', '_mm512_alignr_epi32::<8>(a, _mm512_setzero_si512())')},\n"
+        "            3 =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m512i')], '__m512i', '_mm512_alignr_epi32::<4>(a, _mm512_setzero_si512())')},\n"
+        "            _ =>"
+        f" {emit_call(cm_name, 'self', [], '__m512i', '_mm512_setzero_si512()')},\n"
+        "        }"
+    )
+    shift_bytes_up_arms = "\n".join(
+        f"            {k} =>"
+        f" {emit_call(cm_name, 'self', [('a', '__m512i')], '__m512i', f'_mm512_bslli_epi128::<{k}>(a)')},"
+        for k in range(1, 16)
+    )
+    shift_bytes_up_in_128 = (
+        f"match BYTES {{\n            0 => a,\n{shift_bytes_up_arms}\n         "
+        "   _ =>"
+        f" {emit_call(cm_name, 'self', [], '__m512i', '_mm512_setzero_si512()')},\n"
+        "        }"
+    )
+
+  xor_tbl_spec = {
+      "u8_tbl64_ty": f"[{ir}; 4]",
+      "u8_prep_tbl64": ("direct", "generic_ops::prepare_u8_table_64_xor(self, table)"),
+      "u8_lkup_tbl64": (
+          "direct",
+          "generic_ops::u8_table_lookup_64_xor_in_range(self, table, indices)",
+      ),
+      "u8_tbl128_ty": f"([{ir}; 4], [{ir}; 4])",
+      "u8_prep_tbl128": ("direct", "generic_ops::prepare_u8_table_128_xor(self, table)"),
+      "u8_lkup_tbl128": (
+          "direct",
+          "generic_ops::u8_table_lookup_128_xor_in_range(self, table, indices)",
+      ),
+  }
+  icl_tbl_spec = {
+      "u8_tbl64_ty": "__m512i",
+      "u8_prep_tbl64": ("call", "arch_ops::_mm512_loadu_si512_u8(table)"),
+      "u8_lkup_tbl64": ("call", "_mm512_permutexvar_epi8(indices, table)"),
+      "u8_tbl128_ty": "(__m512i, __m512i)",
+      "u8_prep_tbl128": (
+          "call",
+          "(arch_ops::_mm512_loadu_si512_u8(table.first_chunk().unwrap()),"
+          " arch_ops::_mm512_loadu_si512_u8(table.last_chunk().unwrap()))",
+      ),
+      "u8_lkup_tbl128": ("call", "_mm512_permutex2var_epi8(table.0, indices, table.1)"),
+  }
+
   spec = {
-      "name": {128: "Sse42Descriptor", 256: "AvxDescriptor", 512: "Avx512Descriptor"}[bits],
+      "name": {
+          128: "Sse42Descriptor",
+          256: "AvxDescriptor",
+          512: "Avx512Descriptor",
+      }[bits],
+      "super_imports": (
+          [
+              "Avx512Descriptor",
+              "Avx512IclDescriptor",
+              "avx512_call",
+              "avx512_shift",
+              "avx512icl_call",
+          ]
+          if is_512
+          else None
+      ),
       "call_macro": cm_name,
       "shift_macro": {128: "sse42_shift", 256: "avx_shift", 512: "avx512_shift"}[bits],
       "arch": "x86_64",
       "raw_bytes": ir,
+      "u8_raw_128": "__m128i",
+      "ld_dup128": {
+          128: "arch_ops::_mm_loadu_si128_u8(mem)",
+          256: "_mm256_broadcastsi128_si256(arch_ops::_mm_loadu_si128_u8(mem))",
+          512: "_mm512_broadcast_i32x4(arch_ops::_mm_loadu_si128_u8(mem))",
+      }[bits],
+      "ld_2x128": {
+          128: None,
+          256: "arch_ops::_mm256_loadu2_m128i_u8(lo, hi)",
+          512: (
+              "_mm512_inserti32x4::<1>("
+              "_mm512_zextsi128_si512(arch_ops::_mm_loadu_si128_u8(lo)), "
+              "arch_ops::_mm_loadu_si128_u8(hi))"
+          ),
+      }[bits],
+      "bcast128": {
+          128: ("direct", lambda v: v),
+          256: ("call", lambda v: f"_mm256_set_m128i({v}, {v})"),
+          512: ("call", fn_op("_mm512_broadcast_i32x4")),
+      }[bits],
       "tbl_type": ir if bits == 128 else f32r,
       "masks": masks,
       "mask_pack2": mask_packs[0],
       "mask_pack4": mask_packs[1],
       "types": types,
       "combine_shr": combine_shr,
+      "slide_up_128": slide_up_128,
+      "shift_bytes_up_in_128": shift_bytes_up_in_128,
       "il128": {
           128: None,
           256: "(_mm256_permute2x128_si256::<0x20>(a, b), _mm256_permute2x128_si256::<0x31>(a, b))",
@@ -1261,19 +1838,18 @@ def x86_common(bits):
           256: ("call", "_mm256_permutevar8x32_ps(table, indices)"),
           512: ("call", "_mm512_permutexvar_ps(indices, table)"),
       }[bits],
+      **xor_tbl_spec,
       "extra": extra_specs[bits],
   }
   if is_512:
-    spec["super_imports"] = [
-        "Avx512Descriptor",
-        "Avx512IclDescriptor",
-        "avx512_call",
-        "avx512_shift",
-        "avx512icl_call",
-    ]
     spec["split_variants"] = [
-        ("Avx512Descriptor", "avx512_call", spec, extra_specs[512]),
-        ("Avx512IclDescriptor", "avx512_call", spec, extra_specs[512]),
+        ("Avx512Descriptor", "avx512_call", {**spec, **xor_tbl_spec}, extra_specs[512]),
+        (
+            "Avx512IclDescriptor",
+            "avx512icl_call",
+            {**spec, **icl_tbl_spec},
+            extra_512_icl,
+        ),
     ]
   return spec
 
@@ -1320,6 +1896,14 @@ def neon_spec():
               "&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128])); "
               "vaddvq_u16(vaddw_u8(vshll_high_n_u8::<8>(b), vget_low_u8(b))) as u64"
           ),
+          "from_bitmask": (
+              "call",
+              lambda b: (
+                  f"let dup = vcombine_u8(vdup_n_u8({b} as u8), vdup_n_u8(({b}"
+                  " >> 8) as u8)); vtstq_u8(dup, arch_ops::vld1q_u8(&[1, 2, 4,"
+                  " 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]))"
+              ),
+          ),
           **neon_scans(lambda a: f"vreinterpretq_u16_u8({a})", 2, 16),
       },
       "W16": {
@@ -1333,6 +1917,13 @@ def neon_spec():
           "any": lambda a: f"vmaxvq_u16({a}) != 0",
           "bitmask": lambda a: (
               f"vaddvq_u16(vandq_u16({a}, arch_ops::vld1q_u16(&[1, 2, 4, 8, 16, 32, 64, 128]))) as u64"
+          ),
+          "from_bitmask": (
+              "call",
+              lambda b: (
+                  f"vtstq_u16(vdupq_n_u16({b} as u16), arch_ops::vld1q_u16(&[1,"
+                  " 2, 4, 8, 16, 32, 64, 128]))"
+              ),
           ),
           **neon_scans(lambda a: a, 3, 8),
       },
@@ -1348,6 +1939,13 @@ def neon_spec():
           "bitmask": lambda a: (
               f"vaddvq_u32(vandq_u32({a}, arch_ops::vld1q_u32(&[1, 2, 4, 8]))) as u64"
           ),
+          "from_bitmask": (
+              "call",
+              lambda b: (
+                  f"vtstq_u32(vdupq_n_u32({b} as u32), arch_ops::vld1q_u32(&[1,"
+                  " 2, 4, 8]))"
+              ),
+          ),
           **neon_scans(lambda a: f"vreinterpretq_u16_u32({a})", 4, 4),
       },
       "W64": {
@@ -1362,6 +1960,14 @@ def neon_spec():
           "all": lambda a: f"vminvq_u32(vreinterpretq_u32_u64({a})) == u32::MAX",
           "any": lambda a: f"vmaxvq_u32(vreinterpretq_u32_u64({a})) != 0",
           "bitmask": lambda a: f"vaddvq_u64(vandq_u64({a}, arch_ops::vld1q_u64(&[1, 2])))",
+          "from_bitmask": (
+              "call",
+              lambda b: (
+                  f"let bits = vdupq_n_u64({b}); "
+                  "let m = arch_ops::vld1q_u64(&[1, 2]); "
+                  "vceqq_u64(vandq_u64(bits, m), m)"
+              ),
+          ),
           **neon_scans(lambda a: f"vreinterpretq_u16_u64({a})", 5, 2),
       },
   }
@@ -1594,12 +2200,19 @@ def neon_spec():
       f"            {k} => {emit_call('neon_call', 'self', [('lo', 'uint8x16_t'), ('hi', 'uint8x16_t')], 'uint8x16_t', f'vextq_u8::<{k}>(lo, hi)')},"
       for k in range(1, 16)
   )
+  neon_shift_up_arms = "\n".join(
+      f"            {k} => {emit_call('neon_call', 'self', [('a', 'uint8x16_t')], 'uint8x16_t', f'vextq_u8::<{16 - k}>(vdupq_n_u8(0), a)')},"
+      for k in range(1, 16)
+  )
   return {
       "name": "NeonDescriptor",
       "call_macro": "neon_call",
       "shift_macro": "neon_shift",
       "arch": "aarch64",
       "raw_bytes": "uint8x16_t",
+      "u8_raw_128": "uint8x16_t",
+      "ld_dup128": "arch_ops::vld1q_u8(mem)",
+      "bcast128": ("direct", lambda v: v),
       "tbl_type": "uint8x16_t",
       "masks": masks,
       "mask_pack2": {
@@ -1636,12 +2249,46 @@ def neon_spec():
       },
       "types": types,
       "combine_shr": f"match offset {{\n{neon_arms}\n            _ => unreachable!(),\n        }}",
+      "slide_up_128": (
+          "if BLOCKS == 0 { a } else { "
+          f"{emit_call('neon_call', 'self', [], 'uint8x16_t', 'vdupq_n_u8(0)')}"
+          " }"
+      ),
+      "shift_bytes_up_in_128": (
+          f"match BYTES {{\n            0 => a,\n{neon_shift_up_arms}\n"
+          f"            _ => {emit_call('neon_call', 'self', [], 'uint8x16_t', 'vdupq_n_u8(0)')},\n"
+          "        }"
+      ),
       "il128": None,
       "il256": None,
       "prep_tbl8": ("direct", "generic_ops::prepare_table_bf16_8_128(self, table).0"),
       "lkup_tbl8": (
           "direct",
           "generic_ops::table_lookup_bf16_8_128(self, crate::SimdVec(table, self), crate::SimdVec(indices, self)).0",
+      ),
+      "u8_tbl64_ty": "[uint8x16_t; 4]",
+      "u8_prep_tbl64": (
+          "call",
+          "[arch_ops::vld1q_u8(table[0..16].try_into().unwrap()), "
+          "arch_ops::vld1q_u8(table[16..32].try_into().unwrap()), "
+          "arch_ops::vld1q_u8(table[32..48].try_into().unwrap()), "
+          "arch_ops::vld1q_u8(table[48..64].try_into().unwrap())]",
+      ),
+      "u8_lkup_tbl64": (
+          "call",
+          "vqtbl4q_u8(uint8x16x4_t(table[0], table[1], table[2], table[3]), indices)",
+      ),
+      "u8_tbl128_ty": "([uint8x16_t; 4], [uint8x16_t; 4])",
+      "u8_prep_tbl128": (
+          "direct",
+          "(self.prepare_u8_table_64(table.first_chunk().unwrap()), "
+          "self.prepare_u8_table_64(table.last_chunk().unwrap()))",
+      ),
+      "u8_lkup_tbl128": (
+          "call",
+          "vorrq_u8(vqtbl4q_u8(uint8x16x4_t(table.0[0], table.0[1], table.0[2], table.0[3]), indices), "
+          "vqtbl4q_u8(uint8x16x4_t(table.1[0], table.1[1], table.1[2], table.1[3]), "
+          "vsubq_u8(indices, vdupq_n_u8(64))))",
       ),
       "extra": {
           "f32_as_i32": ("call", fn_op("vcvtq_s32_f32")),
@@ -1746,6 +2393,109 @@ def neon_spec():
               "call",
               lambda a, idx: f"vqtbl1q_u8({a}, vshrq_n_u8::<4>({idx}))",
           ),
+          "u8_swizzle_128_msb0": (
+              "call",
+              lambda a, idx: (
+                  f"vqtbl1q_u8({a}, vandq_u8({idx}, vdupq_n_u8(0x8F)))"
+              ),
+          ),
+          "u8_swizzle_128_lt16_or_msb": ("call", fn_op("vqtbl1q_u8")),
+          "u8_concat_even": ("call", fn_op("vuzp1q_u8")),
+          "u8_load_low64_zero": (
+              "call",
+              lambda mem: (
+                  f"vcombine_u8(arch_ops::vld1_u8({mem}), vdup_n_u8(0))"
+              ),
+          ),
+          "u8_two_tables_lookup_128_in_range": (
+              "call",
+              lambda a, b, idx: f"vqtbl2q_u8(uint8x16x2_t({a}, {b}), {idx})",
+          ),
+          "u32_table_lookup_lanes": (
+              "call",
+              lambda a, idx: (
+                  f"let masked = vandq_u32({idx}, vdupq_n_u32(3)); let byte_idx"
+                  " = vaddq_u32(vmulq_u32(masked, vdupq_n_u32(0x0404_0404)),"
+                  " vdupq_n_u32(0x0302_0100));"
+                  f" vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32({a}),"
+                  " vreinterpretq_u8_u32(byte_idx)))"
+              ),
+          ),
+          "u32_two_tables_lookup_lanes": (
+              "call",
+              lambda a, b, idx: (
+                  f"let masked = vandq_u32({idx}, vdupq_n_u32(7)); let byte_idx"
+                  " = vaddq_u32(vmulq_u32(masked, vdupq_n_u32(0x0404_0404)),"
+                  " vdupq_n_u32(0x0302_0100));"
+                  f" vreinterpretq_u32_u8(vqtbl2q_u8(uint8x16x2_t(vreinterpretq_u8_u32({a}),"
+                  f" vreinterpretq_u8_u32({b})),"
+                  " vreinterpretq_u8_u32(byte_idx)))"
+              ),
+          ),
+          "u32_load_from_u8": (
+              "call",
+              lambda mem: (
+                  "let u8s ="
+                  f" vreinterpret_u8_u32(vdup_n_u32(u32::from_ne_bytes(*{mem}.first_chunk::<4>().unwrap())));"
+                  " vmovl_u16(vget_low_u16(vmovl_u8(u8s)))"
+              ),
+          ),
+          "u32_compress_zero": (
+              "call",
+              lambda mask_bits, src: (
+                  f"vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32({src}),"
+                  f" arch_ops::vld1q_u8(&generic_ops::COMPRESS_U32_4[({mask_bits}"
+                  " & 0xF) as usize])))"
+              ),
+          ),
+          "u8_compress_store": (
+              "direct",
+              lambda v, mask, dest: (
+                  f"if let Some(dest) = {dest}.first_chunk_mut::<16>() {{\n    "
+                  "        neon_call!(self, |v: uint8x16_t, mask: uint8x16_t,"
+                  " dest: &mut [u8; 16]| -> usize {\n               "
+                  " arch_ops::u8_compress_store_neon(v, mask, dest)\n         "
+                  "   })\n        } else {\n           "
+                  f" generic_ops::u8_compress_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {dest})\n        }}"
+              ),
+          ),
+          "u8_partition_store": (
+              "direct",
+              lambda v, mask, left, right: (
+                  "if let (Some(left), Some(right)) ="
+                  f" ({left}.first_chunk_mut::<16>(),"
+                  f" {right}.first_chunk_mut::<16>()) {{\n            "
+                  "neon_call!(self, |v: uint8x16_t, mask: uint8x16_t,"
+                  " left: &mut [u8; 16], right: &mut [u8; 16]| -> (usize,"
+                  " usize) {\n               "
+                  " arch_ops::u8_partition_store_neon(v, mask, left, right)\n  "
+                  "          })\n        } else {\n           "
+                  f" generic_ops::u8_partition_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {left},"
+                  f" {right})\n        }}"
+              ),
+          ),
+          "bytes_popcount": (
+              "direct",
+              lambda slice: (
+                  f"generic_ops::popcount_bytes_u8_simd(self, {slice})"
+              ),
+          ),
+          "w8_mask_to_bitmask_x4": (
+              "call",
+              lambda m0, m1, m2, m3: (
+                  f"arch_ops::neon_mask8_to_bitmask_x4({m0}, {m1}, {m2}, {m3})"
+              ),
+          ),
+          "u32_msb_to_bitmask": (
+              "call",
+              lambda a: (
+                  f"vaddvq_u32(vshlq_u32(vshrq_n_u32::<31>({a}),"
+                  " arch_ops::vld1q_s32(&[0, 1, 2, 3]))) as u64"
+              ),
+          ),
+          "u8_sum_to_u64": ("call", lambda a: f"vaddlvq_u8({a}) as u64"),
       },
   }
 
@@ -1782,6 +2532,10 @@ def wasm_spec():
           "all": fn_op(all_fn),
           "any": fn_op("v128_any_true"),
           "bitmask": lambda a, bm=bm_fn: f"{bm}({a}) as u64",
+          "from_bitmask": (
+              "direct",
+              lambda b, wf=wn.lower(): f"generic_ops::mask_from_bitmask_{wf}(self, {b})",
+          ),
           "first_true": lambda a, bm=bm_fn, l=lanes: (
               f"(({bm}({a}) as u32) | (1u32 << {l})).trailing_zeros() as usize"
           ),
@@ -1993,12 +2747,19 @@ def wasm_spec():
       f"            {k} => {emit_call('simd128_call', 'self', [('lo', 'v128'), ('hi', 'v128')], 'v128', 'i8x16_shuffle::<' + ', '.join(str(k + j) for j in range(16)) + '>(lo, hi)')},"
       for k in range(1, 16)
   )
+  wasm_shift_up_arms = "\n".join(
+      f"            {k} => {emit_call('simd128_call', 'self', [('a', 'v128')], 'v128', 'i8x16_shuffle::<' + ', '.join(str(16 - k + j) for j in range(16)) + '>(u8x16_splat(0), a)')},"
+      for k in range(1, 16)
+  )
   return {
       "name": "Simd128Descriptor",
       "call_macro": "simd128_call",
       "shift_macro": "simd128_shift",
       "arch": "wasm32",
       "raw_bytes": "v128",
+      "u8_raw_128": "v128",
+      "ld_dup128": "arch_ops::v128_load_u8(mem)",
+      "bcast128": ("direct", lambda v: v),
       "tbl_type": "v128",
       "masks": masks,
       "mask_pack2": {
@@ -2021,6 +2782,16 @@ def wasm_spec():
       },
       "types": types,
       "combine_shr": f"match offset {{\n{wasm_arms}\n            _ => unreachable!(),\n        }}",
+      "slide_up_128": (
+          "if BLOCKS == 0 { a } else { "
+          f"{emit_call('simd128_call', 'self', [], 'v128', 'u8x16_splat(0)')}"
+          " }"
+      ),
+      "shift_bytes_up_in_128": (
+          f"match BYTES {{\n            0 => a,\n{wasm_shift_up_arms}\n"
+          f"            _ => {emit_call('simd128_call', 'self', [], 'v128', 'u8x16_splat(0)')},\n"
+          "        }"
+      ),
       "il128": None,
       "il256": None,
       "prep_tbl8": ("direct", "generic_ops::prepare_table_bf16_8_128(self, table).0"),
@@ -2028,6 +2799,12 @@ def wasm_spec():
           "direct",
           "generic_ops::table_lookup_bf16_8_128(self, crate::SimdVec(table, self), crate::SimdVec(indices, self)).0",
       ),
+      "u8_tbl64_ty": "[v128; 4]",
+      "u8_prep_tbl64": ("direct", "generic_ops::prepare_u8_table_64_xor(self, table)"),
+      "u8_lkup_tbl64": ("direct", "generic_ops::u8_table_lookup_64_xor_in_range(self, table, indices)"),
+      "u8_tbl128_ty": "([v128; 4], [v128; 4])",
+      "u8_prep_tbl128": ("direct", "generic_ops::prepare_u8_table_128_xor(self, table)"),
+      "u8_lkup_tbl128": ("direct", "generic_ops::u8_table_lookup_128_xor_in_range(self, table, indices)"),
       "extra": {
           "f32_as_i32": ("call", fn_op("i32x4_trunc_sat_f32x4")),
           "f32_round_store_u8": (
@@ -2127,6 +2904,93 @@ def wasm_spec():
               "call",
               lambda a, idx: f"i8x16_swizzle({a}, u8x16_shr({idx}, 4))",
           ),
+          "u8_swizzle_128_msb0": (
+              "call",
+              lambda a, idx: (
+                  f"i8x16_swizzle({a}, v128_and({idx}, u8x16_splat(0x8F)))"
+              ),
+          ),
+          "u8_swizzle_128_lt16_or_msb": ("call", fn_op("i8x16_swizzle")),
+          "u8_concat_even": (
+              "call",
+              lambda lo, hi: (
+                  "i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22,"
+                  f" 24, 26, 28, 30>({lo}, {hi})"
+              ),
+          ),
+          "u8_load_low64_zero": (
+              "call",
+              lambda mem: f"arch_ops::v128_load64_zero_u8({mem})",
+          ),
+          "u8_two_tables_lookup_128_in_range": (
+              "call",
+              lambda a, b, idx: (
+                  f"let lo = i8x16_swizzle({a}, {idx}); let hi ="
+                  f" i8x16_swizzle({b}, i8x16_sub({idx}, u8x16_splat(16)));"
+                  " v128_or(lo, hi)"
+              ),
+          ),
+          "u32_table_lookup_lanes": (
+              "direct",
+              lambda a, idx: (
+                  "generic_ops::u32_table_lookup_lanes_128(self,"
+                  f" crate::SimdVec({a}, self), crate::SimdVec({idx}, self)).0"
+              ),
+          ),
+          "u32_two_tables_lookup_lanes": (
+              "direct",
+              lambda a, b, idx: (
+                  "generic_ops::u32_two_tables_lookup_lanes_128(self,"
+                  f" crate::SimdVec({a}, self), crate::SimdVec({b}, self),"
+                  f" crate::SimdVec({idx}, self)).0"
+              ),
+          ),
+          "u32_load_from_u8": (
+              "call",
+              lambda mem: (
+                  f"u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(arch_ops::v128_load32_zero_u8({mem}.first_chunk().unwrap())))"
+              ),
+          ),
+          "u32_compress_zero": (
+              "call",
+              lambda mask_bits, src: (
+                  f"i8x16_swizzle({src},"
+                  f" arch_ops::v128_load_u8(&generic_ops::COMPRESS_U32_4[({mask_bits}"
+                  " & 0xF) as usize]))"
+              ),
+          ),
+          "u8_compress_store": (
+              "direct",
+              lambda v, mask, dest: (
+                  f"if let Some(dest) = {dest}.first_chunk_mut::<16>() {{\n    "
+                  "        simd128_call!(self, |v: v128, mask: v128, dest:"
+                  " &mut [u8; 16]| -> usize {\n               "
+                  " arch_ops::u8_compress_store_simd128(v, mask, dest)\n      "
+                  "      })\n        } else {\n           "
+                  f" generic_ops::u8_compress_store_tail(crate::SimdVec({v},"
+                  f" self), crate::SimdMask({mask}, self), {dest})\n        }}"
+              ),
+          ),
+          "bytes_popcount": (
+              "direct",
+              lambda slice: (
+                  f"generic_ops::popcount_bytes_u8_simd(self, {slice})"
+              ),
+          ),
+          "u32_msb_to_bitmask": (
+              "call",
+              lambda a: f"i32x4_bitmask({a}) as u64",
+          ),
+          "u8_sum_to_u64": (
+              "call",
+              lambda a: (
+                  "let p ="
+                  f" u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16({a}));"
+                  " let s = i32x4_add(p, i64x2_shuffle::<1, 0>(p, p));"
+                  " u32x4_extract_lane::<0>(i32x4_add(s, i32x4_shuffle::<1, 0,"
+                  " 3, 2>(s, s))) as u64"
+              ),
+          ),
       },
   }
 
@@ -2158,6 +3022,10 @@ def render_isa(spec):
   i32r, f32r = spec["types"]["i32"]["raw"], spec["types"]["f32"]["raw"]
   i64r, f64r = spec["types"]["i64"]["raw"], spec["types"]["f64"]["raw"]
   i16r, u8r = spec["types"]["i16"]["raw"], spec["types"]["u8"]["raw"]
+  u8r128 = spec["u8_raw_128"]
+  u32r = spec["types"]["u32"]["raw"]
+  w8mr = spec["masks"]["W8"]["raw"]
+  w32mr = spec["masks"]["W32"]["raw"]
 
   lines = [
       FILE_HEADER,
@@ -2169,7 +3037,7 @@ def render_isa(spec):
       "    ArithBackend, BytesBackend, CompareBackend, DescriptorSealed, Element, F32ExtraBackend,",
       "    F64ExtraBackend, FloatBackend, I16ExtraBackend, I32ExtraBackend, I64ExtraBackend,",
       "    IntBitBackend, LaneBackend, MaskBackend, MaskPack2Backend, MaskPack4Backend, MulBackend,",
-      "    SatBackend, SignedBackend, U8ExtraBackend,",
+      "    SatBackend, SignedBackend, U8ExtraBackend, U32ExtraBackend,",
       "};",
       "use crate::{W8, W16, W32, W64, generic_ops};",
       "",
@@ -2180,10 +3048,33 @@ def render_isa(spec):
   # BytesBackend & DescriptorSealed
   bytes_methods = [
       "    #[inline(always)]\n"
+      f"    fn load_dup128_bytes(self, mem: &[u8; 16]) -> {rb} {{\n"
+      f"        {emit_call(cm, 'self', [('mem', '&[u8; 16]')], rb, spec['ld_dup128'])}\n"
+      "    }",
+      "    #[inline(always)]\n"
+      f"    fn broadcast_128_bytes(self, v: {u8r128}) -> {rb} {{\n"
+      f"        {emit_extra_body(cm, [('v', u8r128)], rb, spec['bcast128'])}\n"
+      "    }",
+      "    #[inline(always)]\n"
       f"    fn combine_shift_right_bytes(self, lo: {rb}, hi: {rb}, offset: usize) -> {rb} {{\n"
       f"        {spec['combine_shr']}\n"
-      "    }"
+      "    }",
+      "    #[inline(always)]\n"
+      f"    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: {rb}) -> {rb} {{\n"
+      f"        {spec['slide_up_128']}\n"
+      "    }",
+      "    #[inline(always)]\n"
+      f"    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: {rb}) -> {rb} {{\n"
+      f"        {spec['shift_bytes_up_in_128']}\n"
+      "    }",
   ]
+  if spec.get("ld_2x128"):
+    bytes_methods.append(
+        "    #[inline(always)]\n"
+        f"    fn load_2x128_bytes(self, lo: &[u8; 16], hi: &[u8; 16]) -> {rb} {{\n"
+        f"        {emit_call(cm, 'self', [('lo', '&[u8; 16]'), ('hi', '&[u8; 16]')], rb, spec['ld_2x128'])}\n"
+        "    }"
+    )
   if spec["il128"]:
     bytes_methods.append(
         "    #[inline(always)]\n"
@@ -2203,7 +3094,7 @@ def render_isa(spec):
     out_shared.extend(bytes_methods)
   out_shared.append("}\n")
 
-  def emit_descriptor_sealed(target_ty, target_cm, var_spec):
+  def emit_descriptor_sealed(target_ty, target_cm, var_spec, var_ex):
     prep_mode, prep_expr = var_spec["prep_tbl8"]
     prep_body = (
         prep_expr
@@ -2214,11 +3105,68 @@ def render_isa(spec):
     lk_body = (
         lk_expr
         if lk_mode == "direct"
-        else emit_call(target_cm, "self", [("table", tt), ("indices", i32r)], f32r, lk_expr)
+        else emit_call(
+            target_cm, "self", [("table", tt), ("indices", i32r)], f32r, lk_expr
+        )
     )
+    u8t64 = var_spec["u8_tbl64_ty"]
+    p64_mode, p64_expr = var_spec["u8_prep_tbl64"]
+    p64_body = (
+        p64_expr
+        if p64_mode == "direct"
+        else emit_call(
+            target_cm, "self", [("table", "&[u8; 64]")], u8t64, p64_expr
+        )
+    )
+    l64_mode, l64_expr = var_spec["u8_lkup_tbl64"]
+    l64_body = (
+        l64_expr
+        if l64_mode == "direct"
+        else emit_call(
+            target_cm, "self", [("table", u8t64), ("indices", u8r)], u8r, l64_expr
+        )
+    )
+    u8t128 = var_spec["u8_tbl128_ty"]
+    p128_mode, p128_expr = var_spec["u8_prep_tbl128"]
+    p128_body = (
+        p128_expr
+        if p128_mode == "direct"
+        else emit_call(
+            target_cm, "self", [("table", "&[u8; 128]")], u8t128, p128_expr
+        )
+    )
+    l128_mode, l128_expr = var_spec["u8_lkup_tbl128"]
+    l128_body = (
+        l128_expr
+        if l128_mode == "direct"
+        else emit_call(
+            target_cm, "self", [("table", u8t128), ("indices", u8r)], u8r, l128_expr
+        )
+    )
+    desc_extra_impl = ""
+    if "bytes_popcount" in var_ex:
+      desc_extra_impl += f"""
+    #[inline(always)]
+    fn bytes_popcount(self, slice: &[u8]) -> usize {{
+        {emit_extra_body(target_cm, [('slice', '&[u8]')], 'usize', var_ex['bytes_popcount'])}
+    }}"""
+    if "w8_mask_to_bitmask_x4" in var_ex:
+      desc_extra_impl += f"""
+    #[inline(always)]
+    fn w8_mask_to_bitmask_x4(self, m0: {w8mr}, m1: {w8mr}, m2: {w8mr}, m3: {w8mr}) -> u64 {{
+        {emit_extra_body(target_cm, [('m0', w8mr), ('m1', w8mr), ('m2', w8mr), ('m3', w8mr)], 'u64', var_ex['w8_mask_to_bitmask_x4'])}
+    }}"""
+    if "u32_msb_to_bitmask" in var_ex:
+      desc_extra_impl += f"""
+    #[inline(always)]
+    fn u32_msb_to_bitmask(self, a: {u32r}) -> u64 {{
+        {emit_extra_body(target_cm, [('a', u32r)], 'u64', var_ex['u32_msb_to_bitmask'])}
+    }}"""
     lines.append(
         f"""impl DescriptorSealed for {target_ty} {{
     type RawBf16Table8 = {tt};
+    type RawU8Table64 = {u8t64};
+    type RawU8Table128 = {u8t128};
 
     #[inline(always)]
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> {tt} {{
@@ -2229,13 +3177,33 @@ def render_isa(spec):
     fn table_lookup_bf16_8(self, table: {tt}, indices: {i32r}) -> {f32r} {{
         {lk_body}
     }}
+
+    #[inline(always)]
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> {u8t64} {{
+        {p64_body}
+    }}
+
+    #[inline(always)]
+    fn u8_table_lookup_64_in_range(self, table: {u8t64}, indices: {u8r}) -> {u8r} {{
+        {l64_body}
+    }}
+
+    #[inline(always)]
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> {u8t128} {{
+        {p128_body}
+    }}
+
+    #[inline(always)]
+    fn u8_table_lookup_128_in_range(self, table: {u8t128}, indices: {u8r}) -> {u8r} {{
+        {l128_body}
+    }}{desc_extra_impl}
 }}
 """
     )
 
   variants = spec.get("split_variants") or [(d, cm, spec, spec["extra"])]
-  for target_ty, target_cm, var_spec, _var_ex in variants:
-    emit_descriptor_sealed(target_ty, target_cm, var_spec)
+  for target_ty, target_cm, var_spec, var_ex in variants:
+    emit_descriptor_sealed(target_ty, target_cm, var_spec, var_ex)
 
   # MaskBackend
   for wn in ("W8", "W16", "W32", "W64"):
@@ -2292,6 +3260,10 @@ def render_isa(spec):
     #[inline(always)]
     fn mask_last_false(self, a: {mr}) -> usize {{
         {emit_call(cm, 'self', [('a', mr)], 'usize', m['last_false']('a'))}
+    }}
+    #[inline(always)]
+    fn mask_from_bitmask(self, bits: u64) -> {mr} {{
+        {emit_extra_body(cm, [('bits', 'u64')], mr, m['from_bitmask'])}
     }}
 }}
 """
@@ -2355,6 +3327,16 @@ def render_isa(spec):
     #[inline(always)]
     fn store_interleaved_4(self, a: {r}, b: {r}, c: {r}, e: {r}, dest: &mut [{t}]) {{
         {emit_call(cm, 'self', [('a', r), ('b', r), ('c', r), ('e', r), ('dest', f'&mut [{t}]')], None, si4('a', 'b', 'c', 'e', 'dest'))}
+    }}"""
+    elif "si2_direct" in v:
+      si_methods = f"""
+    #[inline(always)]
+    fn store_interleaved_2(self, a: {r}, b: {r}, dest: &mut [{t}]) {{
+        {v['si2_direct']}
+    }}
+    #[inline(always)]
+    fn store_interleaved_3(self, a: {r}, b: {r}, c: {r}, dest: &mut [{t}]) {{
+        {v['si3_direct']}
     }}"""
     if "ld" in v:
       ld2, ld3, ld4 = v["ld"]
@@ -2638,7 +3620,7 @@ impl MulBackend<{t}> for {d} {{
     #[inline(always)]
     fn shr<const AMOUNT: u32>(self, a: {r}) -> {r} {{
         {sm}!(self, AMOUNT, |a: {r}| -> {r} {{ {v['shr']} }})
-    }}{shv}{cnt}
+    }}{shv}
     #[inline(always)]
     fn reduce_or(self, a: {r}) -> {t} {{
         {emit_call(cm, 'self', [('a', r)], t, v['ror']('a'))}
@@ -2646,7 +3628,7 @@ impl MulBackend<{t}> for {d} {{
     #[inline(always)]
     fn reduce_and(self, a: {r}) -> {t} {{
         {emit_call(cm, 'self', [('a', r)], t, v['rand']('a'))}
-    }}
+    }}{cnt}
 }}
 """
       )
@@ -2757,13 +3739,13 @@ impl I16ExtraBackend for {d} {{
     fn i16_madd_to_i32(self, a: {i16r}, b: {i16r}) -> {i32r} {{
         {emit_extra_body(cm, [('a', i16r), ('b', i16r)], i32r, ex['i16_madd_to_i32'])}
     }}
-}}
-"""
+}}"""
   )
 
-  for target_ty, target_cm, _var_spec, var_ex in variants:
+  def emit_u8_extra(target_ty, target_cm, var_ex):
     lines.append(
-        f"""impl U8ExtraBackend for {target_ty} {{
+        f"""
+impl U8ExtraBackend for {target_ty} {{
     #[inline(always)]
     fn u8_swizzle_128_or_zero(self, a: {u8r}, indices: {u8r}) -> {u8r} {{
         {emit_extra_body(target_cm, [('a', u8r), ('indices', u8r)], u8r, var_ex['u8_swizzle_128_or_zero'])}
@@ -2776,10 +3758,109 @@ impl I16ExtraBackend for {d} {{
     fn u8_swizzle_128_nibbles_hi(self, a: {u8r}, indices: {u8r}) -> {u8r} {{
         {emit_extra_body(target_cm, [('a', u8r), ('indices', u8r)], u8r, var_ex['u8_swizzle_128_nibbles_hi'])}
     }}
+    #[inline(always)]
+    fn u8_swizzle_128_msb0(self, a: {u8r}, indices: {u8r}) -> {u8r} {{
+        {emit_extra_body(target_cm, [('a', u8r), ('indices', u8r)], u8r, var_ex['u8_swizzle_128_msb0'])}
+    }}
+    #[inline(always)]
+    fn u8_swizzle_128_lt16_or_msb(self, a: {u8r}, indices: {u8r}) -> {u8r} {{
+        {emit_extra_body(target_cm, [('a', u8r), ('indices', u8r)], u8r, var_ex['u8_swizzle_128_lt16_or_msb'])}
+    }}
+    #[inline(always)]
+    fn u8_concat_even(self, lo: {u8r}, hi: {u8r}) -> {u8r} {{
+        {emit_extra_body(target_cm, [('lo', u8r), ('hi', u8r)], u8r, var_ex['u8_concat_even'])}
+    }}
+    #[inline(always)]
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> {u8r} {{
+        {emit_extra_body(target_cm, [('mem', '&[u8; 8]')], u8r, var_ex['u8_load_low64_zero'])}
+    }}
+    #[inline(always)]
+    fn u8_two_tables_lookup_128_in_range(
+        self,
+        a: {u8r128},
+        b: {u8r128},
+        indices: {u8r128},
+    ) -> {u8r128} {{
+        {emit_extra_body(target_cm, [('a', u8r128), ('b', u8r128), ('indices', u8r128)], u8r128, var_ex['u8_two_tables_lookup_128_in_range'])}
+    }}"""
+    )
+    if "u8_partition_store" in var_ex:
+      lines.append(
+          f"""    #[inline(always)]
+    fn u8_partition_store(self, v: {u8r}, mask: {w8mr}, left: &mut [u8], right: &mut [u8]) -> (usize, usize) {{
+        {emit_extra_body(target_cm, [('v', u8r), ('mask', w8mr), ('left', '&mut [u8]'), ('right', '&mut [u8]')], '(usize, usize)', var_ex['u8_partition_store'])}
+    }}"""
+      )
+    if "u8_compress_store" in var_ex:
+      lines.append(
+          f"""    #[inline(always)]
+    fn u8_compress_store(self, v: {u8r}, mask: {w8mr}, dest: &mut [u8]) -> usize {{
+        {emit_extra_body(target_cm, [('v', u8r), ('mask', w8mr), ('dest', '&mut [u8]')], 'usize', var_ex['u8_compress_store'])}
+    }}"""
+      )
+    if "u8_expand_zero" in var_ex:
+      lines.append(
+          f"""    #[inline(always)]
+    fn u8_expand_zero(self, mask_bits: u64, src: {u8r}) -> {u8r} {{
+        {emit_extra_body(target_cm, [('mask_bits', 'u64'), ('src', u8r)], u8r, var_ex['u8_expand_zero'])}
+    }}
+    #[inline(always)]
+    fn u8_expand_merge(self, base: {u8r}, mask_bits: u64, src: {u8r}) -> {u8r} {{
+        {emit_extra_body(target_cm, [('base', u8r), ('mask_bits', 'u64'), ('src', u8r)], u8r, var_ex['u8_expand_merge'])}
+    }}
+    #[inline(always)]
+    fn u8_load_expand_zero(self, mask_bits: u64, mem: &[u8]) -> {u8r} {{
+        {emit_extra_body(target_cm, [('mask_bits', 'u64'), ('mem', '&[u8]')], u8r, var_ex['u8_load_expand_zero'])}
+    }}
+    #[inline(always)]
+    fn u8_load_expand_merge(self, base: {u8r}, mask_bits: u64, mem: &[u8]) -> {u8r} {{
+        {emit_extra_body(target_cm, [('base', u8r), ('mask_bits', 'u64'), ('mem', '&[u8]')], u8r, var_ex['u8_load_expand_merge'])}
+    }}
+    #[inline(always)]
+    fn u8_compress_zero(self, mask_bits: u64, src: {u8r}) -> {u8r} {{
+        {emit_extra_body(target_cm, [('mask_bits', 'u64'), ('src', u8r)], u8r, var_ex['u8_compress_zero'])}
+    }}"""
+      )
+    if "u8_sum_to_u64" in var_ex:
+      lines.append(
+          f"""    #[inline(always)]
+    fn u8_sum_to_u64(self, a: {u8r}) -> u64 {{
+        {emit_extra_body(target_cm, [('a', u8r)], 'u64', var_ex['u8_sum_to_u64'])}
+    }}"""
+      )
+    lines.append("}\n")
+
+  for target_ty, target_cm, _var_spec, var_ex in variants:
+    emit_u8_extra(target_ty, target_cm, var_ex)
+
+  u32_expand_tail = ""
+  if "u32_expand_zero" in ex:
+    u32_expand_tail = f"""
+    #[inline(always)]
+    fn u32_expand_zero(self, mask: {w32mr}, src: {u32r}) -> {u32r} {{
+        {emit_extra_body(cm, [('mask', w32mr), ('src', u32r)], u32r, ex['u32_expand_zero'])}
+    }}"""
+  out_shared.append(
+      f"""impl U32ExtraBackend for {d} {{
+    #[inline(always)]
+    fn u32_table_lookup_lanes(self, a: {u32r}, indices: {u32r}) -> {u32r} {{
+        {emit_extra_body(cm, [('a', u32r), ('indices', u32r)], u32r, ex['u32_table_lookup_lanes'])}
+    }}
+    #[inline(always)]
+    fn u32_two_tables_lookup_lanes(self, a: {u32r}, b: {u32r}, indices: {u32r}) -> {u32r} {{
+        {emit_extra_body(cm, [('a', u32r), ('b', u32r), ('indices', u32r)], u32r, ex['u32_two_tables_lookup_lanes'])}
+    }}
+    #[inline(always)]
+    fn u32_load_from_u8(self, mem: &[u8]) -> {u32r} {{
+        {emit_extra_body(cm, [('mem', '&[u8]')], u32r, ex['u32_load_from_u8'])}
+    }}{u32_expand_tail}
+    #[inline(always)]
+    fn u32_compress_zero(self, mask_bits: u64, src: {u32r}) -> {u32r} {{
+        {emit_extra_body(cm, [('mask_bits', 'u64'), ('src', u32r)], u32r, ex['u32_compress_zero'])}
+    }}
 }}
 """
-    )
-
+  )
   if is_split:
     lines.append("macro_rules! impl_avx512_common {\n    ($d:ty) => {")
     for block in shared_lines:

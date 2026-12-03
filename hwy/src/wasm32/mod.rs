@@ -26,6 +26,7 @@ impl SimdDescriptor128 for Simd128Descriptor {}
 impl SimdDescriptor for Simd128Descriptor {
     const BYTES: usize = 16;
     const IS_EMULATED: bool = false;
+    const HAS_FAST_BYTE_EXPAND_COMPRESS: bool = false;
     type Descriptor256 = Self;
     type Descriptor128 = Self;
 

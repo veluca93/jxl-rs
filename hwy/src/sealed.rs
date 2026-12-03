@@ -32,6 +32,7 @@ pub trait MaskWidth: Sized + Copy + Debug + Send + Sync + 'static {
     fn mask_first_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
     fn mask_last_true<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
     fn mask_last_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize;
+    fn mask_from_bitmask<D: crate::SimdDescriptor>(d: D, bits: u64) -> Self::Raw<D>;
 }
 
 pub trait MaskPack2Width: MaskWidth {
@@ -260,6 +261,7 @@ pub trait MaskBackend<W: MaskWidth>: Copy {
     fn mask_first_false(self, a: Self::MaskRaw) -> usize;
     fn mask_last_true(self, a: Self::MaskRaw) -> usize;
     fn mask_last_false(self, a: Self::MaskRaw) -> usize;
+    fn mask_from_bitmask(self, bits: u64) -> Self::MaskRaw;
 }
 
 pub trait MaskPack2Backend<W: MaskPack2Width>: MaskBackend<W> {
@@ -278,12 +280,25 @@ pub trait MaskPack4Backend<W: MaskPack4Width>: MaskPack2Backend<W> {
 
 pub trait BytesBackend: Copy {
     type RawBytes: Copy + Debug + Send + Sync + 'static;
+    fn load_dup128_bytes(self, mem: &[u8; 16]) -> Self::RawBytes;
+    #[inline(always)]
+    fn load_2x128_bytes(self, _lo: &[u8; 16], _hi: &[u8; 16]) -> Self::RawBytes {
+        unreachable!("<256-bit descriptor")
+    }
+    fn broadcast_128_bytes(
+        self,
+        v: <Self::Descriptor128 as BytesBackend>::RawBytes,
+    ) -> Self::RawBytes
+    where
+        Self: crate::SimdDescriptor;
     fn combine_shift_right_bytes(
         self,
         lo: Self::RawBytes,
         hi: Self::RawBytes,
         offset: usize,
     ) -> Self::RawBytes;
+    fn slide_up_128_blocks<const BLOCKS: usize>(self, a: Self::RawBytes) -> Self::RawBytes;
+    fn shift_bytes_up_in_128<const BYTES: usize>(self, a: Self::RawBytes) -> Self::RawBytes;
     #[inline(always)]
     fn interleave_128_halves(
         self,
@@ -567,6 +582,165 @@ pub trait U8ExtraBackend: LaneBackend<u8> {
         a: <Self as LaneBackend<u8>>::Raw,
         indices: <Self as LaneBackend<u8>>::Raw,
     ) -> <Self as LaneBackend<u8>>::Raw;
+    fn u8_swizzle_128_msb0(
+        self,
+        a: <Self as LaneBackend<u8>>::Raw,
+        indices: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw;
+    fn u8_swizzle_128_lt16_or_msb(
+        self,
+        a: <Self as LaneBackend<u8>>::Raw,
+        indices: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw;
+    fn u8_concat_even(
+        self,
+        lo: <Self as LaneBackend<u8>>::Raw,
+        hi: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw;
+    fn u8_load_low64_zero(self, mem: &[u8; 8]) -> <Self as LaneBackend<u8>>::Raw;
+    fn u8_two_tables_lookup_128_in_range(
+        self,
+        a: <Self::Descriptor128 as LaneBackend<u8>>::Raw,
+        b: <Self::Descriptor128 as LaneBackend<u8>>::Raw,
+        indices: <Self::Descriptor128 as LaneBackend<u8>>::Raw,
+    ) -> <Self::Descriptor128 as LaneBackend<u8>>::Raw
+    where
+        Self: crate::SimdDescriptor;
+    #[inline(always)]
+    fn u8_partition_store(
+        self,
+        v: <Self as LaneBackend<u8>>::Raw,
+        mask: <Self as MaskBackend<W8>>::MaskRaw,
+        left: &mut [u8],
+        right: &mut [u8],
+    ) -> (usize, usize)
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u8_partition_store_default(
+            crate::SimdVec(v, self),
+            crate::SimdMask(mask, self),
+            left,
+            right,
+        )
+    }
+    #[inline(always)]
+    fn u8_expand_zero(
+        self,
+        mask_bits: u64,
+        src: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u8_expand_zero_default(self, mask_bits, src)
+    }
+    #[inline(always)]
+    fn u8_expand_merge(
+        self,
+        base: <Self as LaneBackend<u8>>::Raw,
+        mask_bits: u64,
+        src: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u8_expand_merge_default(self, base, mask_bits, src)
+    }
+    #[inline(always)]
+    fn u8_load_expand_zero(self, mask_bits: u64, mem: &[u8]) -> <Self as LaneBackend<u8>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        let src = <Self as LaneBackend<u8>>::load(self, mem);
+        self.u8_expand_zero(mask_bits, src)
+    }
+    #[inline(always)]
+    fn u8_load_expand_merge(
+        self,
+        base: <Self as LaneBackend<u8>>::Raw,
+        mask_bits: u64,
+        mem: &[u8],
+    ) -> <Self as LaneBackend<u8>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        let src = <Self as LaneBackend<u8>>::load(self, mem);
+        self.u8_expand_merge(base, mask_bits, src)
+    }
+    #[inline(always)]
+    fn u8_compress_zero(
+        self,
+        mask_bits: u64,
+        src: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u8_compress_zero_default(self, mask_bits, src)
+    }
+    #[inline(always)]
+    fn u8_compress_store(
+        self,
+        v: <Self as LaneBackend<u8>>::Raw,
+        mask: <Self as MaskBackend<W8>>::MaskRaw,
+        dest: &mut [u8],
+    ) -> usize
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u8_compress_store_default(
+            crate::SimdVec(v, self),
+            crate::SimdMask(mask, self),
+            dest,
+        )
+    }
+    #[inline(always)]
+    fn u8_sum_to_u64(self, a: <Self as LaneBackend<u8>>::Raw) -> u64
+    where
+        Self: crate::SimdDescriptor,
+    {
+        let mut arr = <u8 as Element>::zero_array::<Self>();
+        <u8 as Element>::store_array(self, a, &mut arr);
+        arr.as_ref().iter().map(|&x| x as u64).sum()
+    }
+}
+
+pub trait U32ExtraBackend: LaneBackend<u32> + MaskBackend<W32> {
+    fn u32_table_lookup_lanes(
+        self,
+        a: <Self as LaneBackend<u32>>::Raw,
+        indices: <Self as LaneBackend<u32>>::Raw,
+    ) -> <Self as LaneBackend<u32>>::Raw;
+    fn u32_two_tables_lookup_lanes(
+        self,
+        a: <Self as LaneBackend<u32>>::Raw,
+        b: <Self as LaneBackend<u32>>::Raw,
+        indices: <Self as LaneBackend<u32>>::Raw,
+    ) -> <Self as LaneBackend<u32>>::Raw;
+    fn u32_load_from_u8(self, mem: &[u8]) -> <Self as LaneBackend<u32>>::Raw;
+    #[inline(always)]
+    fn u32_expand_zero(
+        self,
+        mask: <Self as MaskBackend<W32>>::MaskRaw,
+        src: <Self as LaneBackend<u32>>::Raw,
+    ) -> <Self as LaneBackend<u32>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u32_expand_zero_default(self, mask, src)
+    }
+    #[inline(always)]
+    fn u32_compress_zero(
+        self,
+        mask_bits: u64,
+        src: <Self as LaneBackend<u32>>::Raw,
+    ) -> <Self as LaneBackend<u32>>::Raw
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u32_compress_zero_default(self, mask_bits, src)
+    }
 }
 
 pub trait DescriptorSealed:
@@ -646,6 +820,7 @@ pub trait DescriptorSealed:
     + I64ExtraBackend
     + I16ExtraBackend
     + U8ExtraBackend
+    + U32ExtraBackend
     + Sized
     + Copy
     + Debug
@@ -654,6 +829,8 @@ pub trait DescriptorSealed:
     + 'static
 {
     type RawBf16Table8: Copy + Debug + Send + Sync + 'static;
+    type RawU8Table64: Copy + Debug + Send + Sync + 'static;
+    type RawU8Table128: Copy + Debug + Send + Sync + 'static;
 
     fn prepare_table_bf16_8(self, table: &[f32; 8]) -> Self::RawBf16Table8;
     fn table_lookup_bf16_8(
@@ -661,6 +838,49 @@ pub trait DescriptorSealed:
         table: Self::RawBf16Table8,
         indices: <Self as LaneBackend<i32>>::Raw,
     ) -> <Self as LaneBackend<f32>>::Raw;
+    fn prepare_u8_table_64(self, table: &[u8; 64]) -> Self::RawU8Table64;
+    fn u8_table_lookup_64_in_range(
+        self,
+        table: Self::RawU8Table64,
+        indices: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw;
+    fn prepare_u8_table_128(self, table: &[u8; 128]) -> Self::RawU8Table128;
+    fn u8_table_lookup_128_in_range(
+        self,
+        table: Self::RawU8Table128,
+        indices: <Self as LaneBackend<u8>>::Raw,
+    ) -> <Self as LaneBackend<u8>>::Raw;
+
+    #[inline(always)]
+    fn bytes_popcount(self, slice: &[u8]) -> usize {
+        generic_ops::popcount_bytes_generic(slice)
+    }
+
+    #[inline(always)]
+    fn w8_mask_to_bitmask_x4(
+        self,
+        m0: <Self as MaskBackend<W8>>::MaskRaw,
+        m1: <Self as MaskBackend<W8>>::MaskRaw,
+        m2: <Self as MaskBackend<W8>>::MaskRaw,
+        m3: <Self as MaskBackend<W8>>::MaskRaw,
+    ) -> u64
+    where
+        Self: crate::SimdDescriptor,
+    {
+        assert_eq!(Self::BYTES, 16, "to_bitmask_x4 requires D::BYTES == 16");
+        <Self as MaskBackend<W8>>::mask_to_bitmask(self, m0)
+            | (<Self as MaskBackend<W8>>::mask_to_bitmask(self, m1) << 16)
+            | (<Self as MaskBackend<W8>>::mask_to_bitmask(self, m2) << 32)
+            | (<Self as MaskBackend<W8>>::mask_to_bitmask(self, m3) << 48)
+    }
+
+    #[inline(always)]
+    fn u32_msb_to_bitmask(self, a: <Self as LaneBackend<u32>>::Raw) -> u64
+    where
+        Self: crate::SimdDescriptor,
+    {
+        generic_ops::u32_msb_to_bitmask_default(self, a)
+    }
 }
 
 macro_rules! impl_mask_width {
@@ -679,6 +899,7 @@ macro_rules! impl_mask_width {
             #[inline(always)] fn mask_first_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_first_false(d, a) }
             #[inline(always)] fn mask_last_true<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_last_true(d, a) }
             #[inline(always)] fn mask_last_false<D: crate::SimdDescriptor>(d: D, a: Self::Raw<D>) -> usize { <D as MaskBackend<$w>>::mask_last_false(d, a) }
+            #[inline(always)] fn mask_from_bitmask<D: crate::SimdDescriptor>(d: D, bits: u64) -> Self::Raw<D> { <D as MaskBackend<$w>>::mask_from_bitmask(d, bits) }
         })*
     };
 }

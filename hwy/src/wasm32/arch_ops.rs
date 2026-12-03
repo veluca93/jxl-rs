@@ -177,3 +177,19 @@ pub fn u32x4_load_extend_u16x4(mem_addr: &[u16; 4]) -> v128 {
     // SAFETY: `mem_addr` is valid for 4 `u16`s and supports unaligned loads.
     unsafe { arch::u32x4_load_extend_u16x4(mem_addr.as_ptr()) }
 }
+
+#[inline]
+#[target_feature(enable = "simd128")]
+pub fn u8_compress_store_simd128(v: v128, mask: v128, dest: &mut [u8; 16]) -> usize {
+    let lut_lo = &crate::generic_ops::COMPRESS_LUT8;
+    let lut_hi = &crate::generic_ops::COMPRESS_LUT8_HI;
+    let bits = arch::u8x16_bitmask(mask) as u32;
+    let b0 = (bits & 0xFF) as usize;
+    let b1 = ((bits >> 8) & 0xFF) as usize;
+    let c0 = arch::i8x16_swizzle(v, v128_load64_zero_u8(&lut_lo[b0]));
+    v128_store64_lane0_u8((&mut dest[..8]).try_into().unwrap(), c0);
+    let out0 = (b0.count_ones() as usize).min(8);
+    let c1 = arch::i8x16_swizzle(v, v128_load64_zero_u8(&lut_hi[b1]));
+    v128_store64_lane0_u8((&mut dest[out0..out0 + 8]).try_into().unwrap(), c1);
+    out0 + b1.count_ones() as usize
+}

@@ -215,3 +215,67 @@ pub fn prefetch_et0<T: ?Sized>(r: &T) {
         }
     }
 }
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn u8_compress_parts_neon(v: uint8x16_t, b0: usize, b1: usize, dest: &mut [u8; 16]) -> usize {
+    let lut_lo = &crate::generic_ops::COMPRESS_LUT8;
+    let lut_hi = &crate::generic_ops::COMPRESS_LUT8_HI;
+    let c0 = arch::vqtbl1_u8(v, vld1_u8(&lut_lo[b0]));
+    vst1_u8((&mut dest[..8]).try_into().unwrap(), c0);
+    let out0 = (b0.count_ones() as usize).min(8);
+    let c1 = arch::vqtbl1_u8(v, vld1_u8(&lut_hi[b1]));
+    vst1_u8((&mut dest[out0..out0 + 8]).try_into().unwrap(), c1);
+    out0 + b1.count_ones() as usize
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+pub fn u8_compress_store_neon(v: uint8x16_t, mask: uint8x16_t, dest: &mut [u8; 16]) -> usize {
+    let bits = arch::vandq_u8(
+        mask,
+        vld1q_u8(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]),
+    );
+    let b0 = arch::vaddv_u8(arch::vget_low_u8(bits)) as usize;
+    let b1 = arch::vaddv_u8(arch::vget_high_u8(bits)) as usize;
+    u8_compress_parts_neon(v, b0, b1, dest)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+pub fn u8_partition_store_neon(
+    v: uint8x16_t,
+    mask: uint8x16_t,
+    left: &mut [u8; 16],
+    right: &mut [u8; 16],
+) -> (usize, usize) {
+    let bits = arch::vandq_u8(
+        mask,
+        vld1q_u8(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]),
+    );
+    let b0 = arch::vaddv_u8(arch::vget_low_u8(bits)) as usize;
+    let b1 = arch::vaddv_u8(arch::vget_high_u8(bits)) as usize;
+    let nl = u8_compress_parts_neon(v, b0, b1, left);
+    let _ = u8_compress_parts_neon(v, b0 ^ 0xFF, b1 ^ 0xFF, right);
+    (nl, 16 - nl)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+pub fn neon_mask8_to_bitmask_x4(
+    m0: uint8x16_t,
+    m1: uint8x16_t,
+    m2: uint8x16_t,
+    m3: uint8x16_t,
+) -> u64 {
+    let w = vld1q_u8(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+    let a0 = arch::vandq_u8(m0, w);
+    let a1 = arch::vandq_u8(m1, w);
+    let a2 = arch::vandq_u8(m2, w);
+    let a3 = arch::vandq_u8(m3, w);
+    let p0 = arch::vpaddq_u8(a0, a1);
+    let p1 = arch::vpaddq_u8(a2, a3);
+    let q = arch::vpaddq_u8(p0, p1);
+    let r = arch::vpaddq_u8(q, q);
+    arch::vgetq_lane_u64::<0>(arch::vreinterpretq_u64_u8(r))
+}

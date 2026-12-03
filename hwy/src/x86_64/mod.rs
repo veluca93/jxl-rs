@@ -89,6 +89,7 @@ impl SimdDescriptor128 for Sse42Descriptor {}
 impl SimdDescriptor for Sse42Descriptor {
     const BYTES: usize = 16;
     const IS_EMULATED: bool = false;
+    const HAS_FAST_BYTE_EXPAND_COMPRESS: bool = false;
     type Descriptor256 = Self;
     type Descriptor128 = Self;
 
@@ -198,6 +199,7 @@ impl AvxDescriptor {
 impl SimdDescriptor for AvxDescriptor {
     const BYTES: usize = 32;
     const IS_EMULATED: bool = false;
+    const HAS_FAST_BYTE_EXPAND_COMPRESS: bool = false;
     type Descriptor256 = Self;
     type Descriptor128 = Sse42Descriptor;
 
@@ -352,10 +354,11 @@ impl Avx512IclDescriptor {
 }
 
 macro_rules! impl_avx512_descriptor {
-    ($descr:ident, $tier:ident, [$($tf:literal),+ $(,)?], $enable:literal, $try_method:ident) => {
+    ($descr:ident, $fast_byte_ec:expr, $tier:ident, [$($tf:literal),+ $(,)?], $enable:literal, $try_method:ident) => {
         impl SimdDescriptor for $descr {
             const BYTES: usize = 64;
             const IS_EMULATED: bool = false;
+            const HAS_FAST_BYTE_EXPAND_COMPRESS: bool = $fast_byte_ec;
             type Descriptor256 = AvxDescriptor;
             type Descriptor128 = Sse42Descriptor;
 
@@ -448,6 +451,7 @@ macro_rules! impl_avx512_descriptor {
 
 impl_avx512_descriptor!(
     Avx512Descriptor,
+    false,
     TIER_AVX512,
     [
         "avx512f", "avx512bw", "avx512vl", "avx512dq", "avx2", "fma", "f16c", "bmi1", "bmi2",
@@ -459,6 +463,7 @@ impl_avx512_descriptor!(
 
 impl_avx512_descriptor!(
     Avx512IclDescriptor,
+    true,
     TIER_AVX512_ICL,
     [
         "avx512f",
