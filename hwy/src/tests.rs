@@ -3384,6 +3384,148 @@ fn test_u32_msb_to_bitmask<D: SimdDescriptor>(d: D) {
     });
 }
 
+#[cfg(feature = "aes")]
+#[test]
+fn test_aes_fips197_and_descriptors() {
+    // NIST FIPS 197 Appendix C.1 AES-128 test vector.
+    let key: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ];
+    let pt: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    let expected_ct: [u8; 16] = [
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5,
+        0x5a,
+    ];
+
+    let mut rks_sw = [[0u8; 16]; 11];
+    crate::aes::expand_aes128_keys_sw(&key, &mut rks_sw);
+    assert_eq!(crate::aes::encrypt_rounds_sw(&rks_sw, &pt), expected_ct);
+
+    if let Some(d128) = crate::aes::Aes128Descriptor::new() {
+        let (rks_hw, ct_hw, enc1, last1) = d128.call(|d| {
+            let mut rks = [[0u8; 16]; 11];
+            d.expand_aes128_keys(&key, &mut rks);
+            let b_pt = crate::aes::AesBlock128::load(d, &pt);
+            let b_rk = crate::aes::AesBlock128::load(d, &rks[1]);
+            let ct = d.encrypt_rounds(&rks, b_pt).to_bytes();
+            let e1 = b_pt.aesenc(b_rk).to_bytes();
+            let l1 = b_pt.aesenclast(b_rk).to_bytes();
+            (rks, ct, e1, l1)
+        });
+        assert_eq!(rks_hw, rks_sw);
+        assert_eq!(ct_hw, expected_ct);
+        assert_eq!(enc1, crate::aes::aesenc_sw(&pt, &rks_sw[1]));
+        assert_eq!(last1, crate::aes::aesenclast_sw(&pt, &rks_sw[1]));
+    }
+
+    if let Some(d256) = crate::aes::Vaes256Descriptor::new() {
+        let mut msg256 = [0u8; 32];
+        msg256[..16].copy_from_slice(&pt);
+        msg256[16..].copy_from_slice(&expected_ct);
+        let mut rk256 = [0u8; 32];
+        rk256[..16].copy_from_slice(&rks_sw[1]);
+        rk256[16..].copy_from_slice(&rks_sw[2]);
+        let (out_enc, out_last, folded) = d256.call(|d| {
+            let v = crate::aes::AesBlock256::load(d, &msg256);
+            let k = crate::aes::AesBlock256::load(d, &rk256);
+            let mut e = [0u8; 32];
+            let mut l = [0u8; 32];
+            let enc = v.aesenc(k);
+            enc.store(&mut e);
+            v.aesenclast(k).store(&mut l);
+            let folded = d.as_aes128().call_inlined(|_| enc.xor_halves().to_bytes());
+            (e, l, folded)
+        });
+        assert_eq!(&out_enc[..16], &crate::aes::aesenc_sw(&pt, &rks_sw[1]));
+        assert_eq!(
+            &out_enc[16..],
+            &crate::aes::aesenc_sw(&expected_ct, &rks_sw[2])
+        );
+        assert_eq!(&out_last[..16], &crate::aes::aesenclast_sw(&pt, &rks_sw[1]));
+        assert_eq!(
+            &out_last[16..],
+            &crate::aes::aesenclast_sw(&expected_ct, &rks_sw[2])
+        );
+        let exp_folded: [u8; 16] = std::array::from_fn(|i| out_enc[i] ^ out_enc[16 + i]);
+        assert_eq!(folded, exp_folded);
+    }
+
+    if let Some(d_vl) = crate::aes::Aes128Avx512VlDescriptor::new() {
+        let (rks_hw, ct_hw, e1, l1, x3) = d_vl.call(|d| {
+            let mut rks = [[0u8; 16]; 11];
+            d.expand_aes128_keys(&key, &mut rks);
+            let b_pt = crate::aes::AesBlock128Vl::load(d, &pt);
+            let b_rk1 = crate::aes::AesBlock128Vl::load(d, &rks[1]);
+            let b_rk2 = crate::aes::AesBlock128Vl::load(d, &rks[2]);
+            let ct = d.encrypt_rounds(&rks, b_pt).to_bytes();
+            let e1 = b_pt.aesenc(b_rk1).to_bytes();
+            let l1 = b_pt.aesenclast(b_rk1).to_bytes();
+            let x3 = b_pt.xor3(b_rk1, b_rk2).to_bytes();
+            let _ = d.call_inlined(|d_in| {
+                let mut tmp = crate::aes::AesBlock128Vl::zero(d_in);
+                tmp ^= b_rk1;
+                tmp
+            });
+            (rks, ct, e1, l1, x3)
+        });
+        assert_eq!(rks_hw, rks_sw);
+        assert_eq!(ct_hw, expected_ct);
+        assert_eq!(e1, crate::aes::aesenc_sw(&pt, &rks_sw[1]));
+        assert_eq!(l1, crate::aes::aesenclast_sw(&pt, &rks_sw[1]));
+        let exp_x3: [u8; 16] = std::array::from_fn(|i| pt[i] ^ rks_sw[1][i] ^ rks_sw[2][i]);
+        assert_eq!(x3, exp_x3);
+    }
+
+    if let Some(d256_vl) = crate::aes::VaesAvx512VlDescriptor::new() {
+        let mut msg256 = [0u8; 32];
+        msg256[..16].copy_from_slice(&pt);
+        msg256[16..].copy_from_slice(&expected_ct);
+        let mut rk256 = [0u8; 32];
+        rk256[..16].copy_from_slice(&rks_sw[1]);
+        rk256[16..].copy_from_slice(&rks_sw[2]);
+        let mut rk256_b = [0u8; 32];
+        rk256_b[..16].copy_from_slice(&rks_sw[3]);
+        rk256_b[16..].copy_from_slice(&rks_sw[4]);
+        let (out_enc, out_last, out_x3, folded) = d256_vl.call(|d| {
+            let v = crate::aes::AesBlock256Vl::load(d, &msg256);
+            let k = crate::aes::AesBlock256Vl::load(d, &rk256);
+            let k2 = crate::aes::AesBlock256Vl::load(d, &rk256_b);
+            let mut e = [0u8; 32];
+            let mut l = [0u8; 32];
+            let mut x3 = [0u8; 32];
+            let enc = v.aesenc(k);
+            enc.store(&mut e);
+            v.aesenclast(k).store(&mut l);
+            v.xor3(k, k2).store(&mut x3);
+            let folded = d.call_inlined(|d_in| {
+                let mut z = crate::aes::AesBlock256Vl::zero(d_in);
+                z ^= enc;
+                let _ = d_in.as_vaes256();
+                z.xor_halves().to_bytes()
+            });
+            (e, l, x3, folded)
+        });
+        assert_eq!(&out_enc[..16], &crate::aes::aesenc_sw(&pt, &rks_sw[1]));
+        assert_eq!(
+            &out_enc[16..],
+            &crate::aes::aesenc_sw(&expected_ct, &rks_sw[2])
+        );
+        assert_eq!(&out_last[..16], &crate::aes::aesenclast_sw(&pt, &rks_sw[1]));
+        assert_eq!(
+            &out_last[16..],
+            &crate::aes::aesenclast_sw(&expected_ct, &rks_sw[2])
+        );
+        let exp_x3: [u8; 32] = std::array::from_fn(|i| msg256[i] ^ rk256[i] ^ rk256_b[i]);
+        assert_eq!(out_x3, exp_x3);
+        let exp_folded: [u8; 16] = std::array::from_fn(|i| out_enc[i] ^ out_enc[16 + i]);
+        assert_eq!(folded, exp_folded);
+    }
+}
+
 #[test]
 fn test_avx512_tier_split_and_default_dispatch() {
     #[crate::simd_dispatch(dispatch_default_info)]

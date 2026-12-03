@@ -19,6 +19,7 @@ arbtest = "0.3.2"
 
 [features]
 all-simd = ["sse42", "avx", "avx512icl", "neon", "simd128"]
+aes = []
 sse42 = []
 avx = []
 avx512 = []

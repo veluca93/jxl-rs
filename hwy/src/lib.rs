@@ -23,6 +23,8 @@ mod aarch64;
 #[cfg(target_arch = "wasm32")]
 mod wasm32;
 
+#[cfg(feature = "aes")]
+pub mod aes;
 mod emu128;
 pub mod float16;
 mod generic_ops;

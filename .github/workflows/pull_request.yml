@@ -159,6 +159,10 @@ jobs:
         if: ${{ matrix.simd == 'none' }}
         run: cargo test --release --all --no-fail-fast --no-default-features
 
+      - name: Tests for hwy with aes feature
+        if: ${{ !matrix.target && matrix.simd == 'none' }}
+        run: cargo test --release -p hwy --no-default-features --features aes
+
   coverage:
     runs-on: ubuntu-latest
     steps:
