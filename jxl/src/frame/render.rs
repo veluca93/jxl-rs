@@ -985,8 +985,8 @@ impl Frame {
                 decoder_state.reference_frames.clone(),
                 output_shift as usize,
             )?);
-            // TODO(veluca): we might not need to add an extend stage if the image size is
-            // compatible with the frame size.
+        }
+        if frame_header.needs_extend(decoder_state.file_header.codestream_image_size()) {
             pipeline = pipeline.add_extend_stage(ExtendToImageDimensionsStage::new(
                 frame_header,
                 &decoder_state.file_header,
@@ -1008,6 +1008,10 @@ impl Frame {
                     None,
                 );
             }
+        }
+
+        if !frame_header.is_visible() {
+            return pipeline.build();
         }
 
         if decoder_state.render_spotcolors {
